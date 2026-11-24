@@ -2,7 +2,7 @@
 
 import asyncio
 import time
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from uuid import UUID
 
@@ -18,6 +18,7 @@ from app.domain.daily_report import DailyReport
 from app.domain.webhooks import ALEGRA_WEBHOOK_SUBJECTS, parse_alegra_webhook
 from app.integrations.alegra.client import AlegraClient
 from app.services.analytics_mart import AnalyticsMartService
+from app.services.business_pulse import build_pulse
 from app.services.event_queue import enqueue_event
 from app.services.inventory_snapshot import InventorySnapshotService
 from app.services.invoice_reconciliation import InvoiceReconciliationService
@@ -101,6 +102,13 @@ async def wait_for_postgres() -> None:
             await asyncio.sleep(5)
 
 
+def missing_publications(state: dict, as_of: date, *, force: bool = False) -> tuple[bool, bool]:
+    day = as_of.isoformat()
+    needs_report = force or state["as_of_date"] != day
+    needs_pulse = "pulse_as_of_date" in state and (force or state["pulse_as_of_date"] != day)
+    return needs_report, needs_pulse
+
+
 async def publish_daily(
     *, tenant_id: UUID, weekly_budget: Decimal, lookback_days: int, force: bool = False
 ) -> None:
@@ -121,7 +129,9 @@ async def publish_daily(
     ) as viewer:
         response = await viewer.get("/internal/status")
         response.raise_for_status()
-        if not force and response.json()["as_of_date"] == business_today().isoformat():
+        as_of = business_today()
+        needs_report, needs_pulse = missing_publications(response.json(), as_of, force=force)
+        if not needs_report and not needs_pulse:
             print("daily-report skipped=already_published", flush=True)
             return
         await wait_for_postgres()
@@ -133,11 +143,19 @@ async def publish_daily(
             if not acquired:
                 raise RuntimeError("Ya hay una ejecución nocturna en curso")
             try:
-                await _refresh_and_publish(
-                    viewer, tenant_id=tenant_id, weekly_budget=weekly_budget,
-                    currency_code=currency_code, lookback_days=lookback_days,
-                    alegra_token=settings.alegra_api_basic_token.get_secret_value(),
-                )
+                if needs_report:
+                    as_of = await _refresh_and_publish(
+                        viewer, tenant_id=tenant_id, weekly_budget=weekly_budget,
+                        currency_code=currency_code, lookback_days=lookback_days,
+                        alegra_token=settings.alegra_api_basic_token.get_secret_value(),
+                    )
+                if needs_pulse:
+                    with get_session_factory()() as session:
+                        pulse = build_pulse(session=session, tenant_id=tenant_id, as_of=as_of)
+                    (await viewer.put(
+                        "/internal/pulse", content=pulse.model_dump_json()
+                    )).raise_for_status()
+                    print(f"business-pulse published cut={as_of}", flush=True)
             finally:
                 lock.execute(text("SELECT pg_advisory_unlock(hashtextextended(:key, 0))"), lock_key)
 
@@ -145,7 +163,7 @@ async def publish_daily(
 async def _refresh_and_publish(
     viewer: httpx.AsyncClient, *, tenant_id: UUID, weekly_budget: Decimal,
     currency_code: str, lookback_days: int, alegra_token: str,
-) -> None:
+) -> date:
     response = await viewer.get("/internal/status")
     response.raise_for_status()
     through = response.json()["through"]
@@ -193,3 +211,4 @@ async def _refresh_and_publish(
         f"suppliers={len(report.suppliers)} products={report.recommended_products}",
         flush=True,
     )
+    return report.as_of_date

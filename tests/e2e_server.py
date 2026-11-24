@@ -83,6 +83,22 @@ def main():
                     },
                 }
             ],
+            "bill": [
+                {
+                    "id": "B-1",
+                    "date": today,
+                    "status": "open",
+                    "provider": {"id": "SUP", "name": "Proveedor de prueba"},
+                    "currency": {"code": "COP"},
+                    "purchases": {"items": [
+                        {
+                            "item": {"id": "PC", "name": "Computador de prueba"},
+                            "quantity": 4,
+                            "price": 600000,
+                        }
+                    ]},
+                },
+            ],
         }
         for resource, payloads in data.items():
             persist_resource_batch(session, tenant_id=TENANT, resource=resource, payloads=payloads)

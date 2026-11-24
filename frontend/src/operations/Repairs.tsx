@@ -40,13 +40,23 @@ const next: Record<string, string[]> = {
   cancelled: [],
 };
 
-export default function Repairs({ filters }: { filters: Filters }) {
+const views = [
+  ["open", "En curso"], ["overdue", "Vencidos"],
+  ["approval", "Por aprobar"], ["ready", "Listos para entregar"], ["history", "Historial"],
+];
+
+export default function Repairs({ filters, view, changeView }: {
+  filters: Filters; view: string; changeView: (view: string) => void;
+}) {
+  const active = views.some(([key]) => key === view) ? view : "open";
   const [q, setQ] = useState("");
   const [offset, setOffset] = useState(0);
   const [selected, setSelected] = useState("");
   const [id, setId] = useState(() => crypto.randomUUID());
   const resource = useResource<Row>(
-    `/operations/repairs${query(filters, { q, offset })}`,
+    `/operations/repairs${query(active === "history" ? filters : {
+      currency: filters.currency,
+    }, { q, offset, view: active })}`,
   );
   const mutation = useMutation();
   const data = resource.data || {};
@@ -54,10 +64,15 @@ export default function Repairs({ filters }: { filters: Filters }) {
     <>
       <h2>Servicio técnico y garantías</h2>
       <p className="muted">
-        Cola por fecha de recepción; resultados por fecha de entrega. Cobros y
-        costos son propios del taller, no se añaden de nuevo a las ventas de
-        Alegra.
+        Consulta los pendientes de cualquier fecha. El historial usa fecha de recepción;
+        sus resultados por entrega se mantienen separados de las ventas de Alegra.
       </p>
+      <nav className="view-switch" aria-label="Vistas de servicio técnico">
+        {views.map(([key, label]) => <button type="button" key={key}
+          aria-pressed={active === key} onClick={() => {
+            setOffset(0); setSelected(""); changeView(key);
+          }}>{label}</button>)}
+      </nav>
       <State {...resource} />
       <Notice message={mutation.message} />
       <Table
@@ -67,10 +82,11 @@ export default function Repairs({ filters }: { filters: Filters }) {
           ["open_jobs", "Abiertos"],
           ["awaiting_approval", "Esperando aprobación"],
           ["overdue", "Atrasados"],
+          ["ready", "Listos para entregar"],
           ["warranty_returns", "Garantías registradas"],
         ]}
       />
-      <Table
+      {active === "history" && <Table
         title="Resultados de trabajos entregados en el período"
         items={rows(data.metrics)}
         columns={[
@@ -89,7 +105,7 @@ export default function Repairs({ filters }: { filters: Filters }) {
           ],
           ["missing_cost_or_revenue", "Datos incompletos"],
         ]}
-      />
+      />}
       <details className="advanced-settings">
         <summary>Recibir equipo / registrar garantía</summary>
         <form
@@ -148,7 +164,8 @@ export default function Repairs({ filters }: { filters: Filters }) {
         />
       </label>
       <Table
-        title="Trabajos recibidos en el período"
+        title={active === "history" ? "Trabajos recibidos en el período" :
+          views.find(([key]) => key === active)?.[1] || "Pendientes"}
         items={rows(data.items)}
         columns={[
           [

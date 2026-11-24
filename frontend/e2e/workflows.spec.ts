@@ -3,7 +3,7 @@ import { expect, test } from "@playwright/test";
 test("acceso inválido, API caída, recuperación y catálogo vacío", async ({
   page,
 }) => {
-  await page.goto("/");
+  await page.goto("/?tab=purchase-recommendations");
   await page.getByLabel("Contraseña").fill("wrong");
   await page.getByRole("button", { name: "Ingresar", exact: true }).click();
   await expect(page.getByRole("alert")).toBeVisible();
@@ -21,6 +21,7 @@ test("acceso inválido, API caída, recuperación y catálogo vacío", async ({
       body: JSON.stringify({ detail: "Fallo controlado de prueba" }),
     }),
   );
+  await page.getByRole("button", { name: "Existencias", exact: true }).click();
   await page.getByRole("button", { name: "Productos", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText(
     "Fallo controlado de prueba",
@@ -48,8 +49,10 @@ test("login → consultas reales → captura auditada de los módulos", async ({
   await page.getByLabel("Contraseña").fill("browser-test-password");
   await page.getByRole("button", { name: "Ingresar", exact: true }).click();
   await expect(
-    page.getByRole("heading", { name: "Hoy: qué necesita atención" }),
+    page.getByRole("heading", { name: "Pulso del negocio" }),
   ).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Cómo va el mes" })).toBeVisible();
+  await page.getByRole("button", { name: "Existencias", exact: true }).click();
   await page.getByRole("button", { name: "Productos", exact: true }).click();
   await page
     .getByRole("button", { name: "Computador de prueba", exact: true })
@@ -67,14 +70,21 @@ test("login → consultas reales → captura auditada de los módulos", async ({
   await expect(
     page.getByText("Guardado correctamente.", { exact: true }),
   ).toBeVisible();
+  await page.getByRole("button", { name: "Abastecimiento", exact: true }).click();
+  await page.getByRole("button", { name: "Proveedor de prueba", exact: true }).click();
+  await expect(page.getByRole("heading", {
+    name: "Referencias compradas a este proveedor",
+  })).toBeVisible();
+  await expect(page.getByRole("columnheader", { name: "Último costo" })).toBeVisible();
   await page.getByRole("button", { name: "Pedidos", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Pendientes de recibir" })).toHaveAttribute("aria-pressed", "true");
   await page.getByRole("button", { name: "PO", exact: true }).click();
   await page.getByLabel("Estado", { exact: true }).selectOption("confirmed");
   await page.getByRole("button", { name: "Guardar seguimiento" }).click();
   await expect(
     page.getByText("Guardado correctamente.", { exact: true }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "Caja", exact: true }).click();
+  await page.getByRole("button", { name: "Finanzas", exact: true }).click();
   await page.getByText("Certificar saldo de cierre", { exact: true }).click();
   const today = new Intl.DateTimeFormat("en-CA", {
     timeZone: "America/Bogota",
@@ -89,9 +99,7 @@ test("login → consultas reales → captura auditada de los módulos", async ({
   await expect(
     page.getByText("Guardado correctamente.", { exact: true }),
   ).toBeVisible();
-  await page
-    .getByRole("button", { name: "Servicio técnico", exact: true })
-    .click();
+  await page.getByRole("button", { name: "Operación", exact: true }).click();
   await page
     .getByText("Recibir equipo / registrar garantía", { exact: true })
     .click();
@@ -107,14 +115,45 @@ test("login → consultas reales → captura auditada de los módulos", async ({
   await expect(
     page.getByText("Falla: No enciende", { exact: true }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "Estado", exact: true }).click();
+  await page.getByRole("button", { name: "Estado de datos", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Estado y recuperación" }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "Ventas", exact: true }).click();
+  await page.getByRole("button", { name: "Comercial", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Ventas", exact: true }),
   ).toBeVisible();
   await expect(page.locator(".error")).toHaveCount(0);
   expect(errors).toEqual([]);
+});
+
+test("los filtros y detalles siguen la vista seleccionada", async ({ page }) => {
+  await page.goto("/?tab=payments&seller_key=999&warehouse_key=777&product_key=555");
+  await page.getByLabel("Contraseña").fill("browser-test-password");
+  const payment = page.waitForResponse((r) => r.url().includes("/api/v1/analytics/payments?"));
+  await page.getByRole("button", { name: "Ingresar", exact: true }).click();
+  const request = new URL((await payment).url());
+  expect(request.searchParams.has("seller_key")).toBe(false);
+  expect(request.searchParams.has("warehouse_key")).toBe(false);
+  expect(request.searchParams.has("product_key")).toBe(false);
+  await expect(page.getByRole("heading", { name: "Pagos registrados", exact: true })).toBeVisible();
+  await expect(page.getByLabel("Moneda", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Vendedor", { exact: true })).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Comercial", exact: true }).click();
+  const salesViews = page.getByRole("navigation", { name: "Vistas de ventas" });
+  await expect(salesViews.getByRole("button", { name: "Panorama" })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("heading", { name: "Ventas por día y hora comercial" })).toHaveCount(0);
+  await salesViews.getByRole("button", { name: "Proveedor", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Ventas por proveedor habitual de compra" }).first()).toBeVisible();
+  await page.getByRole("button", { name: "Margen FIFO", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Margen atribuido por proveedor (FIFO)" })).toBeVisible();
+  await page.goBack();
+  await expect(page.getByRole("button", { name: "Proveedor habitual de compra" })).toHaveAttribute("aria-pressed", "true");
+
+  await page.getByRole("button", { name: "Existencias", exact: true }).click();
+  await expect(page.getByLabel("Desde", { exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "Movimientos", exact: true }).click();
+  await expect(page.getByLabel("Desde", { exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Últimos movimientos" })).toBeVisible();
 });

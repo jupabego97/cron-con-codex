@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Filters, query } from "../api";
-import { money, percent } from "../format";
+import { cutDateTime, money, number, percent, shortDate } from "../format";
 import {
   Input,
   Notice,
@@ -35,7 +35,7 @@ export default function Products({
   );
   return (
     <>
-      <h2>Ficha de producto 360°</h2>
+      <h2>Buscar productos</h2>
       <label>
         Buscar nombre o referencia
         <input
@@ -47,6 +47,9 @@ export default function Products({
         />
       </label>
       <State {...catalog} />
+      {selected && (
+        <ProductDetail key={selected} product={selected} filters={filters} />
+      )}
       <Table
         title="Catálogo"
         items={rows(catalog.data?.items)}
@@ -73,9 +76,6 @@ export default function Products({
         total={Number(catalog.data?.total || 0)}
         change={setOffset}
       />
-      {selected && (
-        <ProductDetail key={selected} product={selected} filters={filters} />
-      )}
     </>
   );
 }
@@ -101,9 +101,25 @@ function ProductDetail({
         <>
           <h3>{str(profile.name)}</h3>
           <p className="muted">
-            Ventas y compras: {filters.from_date} a {filters.to_date}. Stock:
-            última captura, independiente del rango.
+            {str(profile.family_name)} · Ref. {str(profile.reference)} ·
+            Ventas y compras del {shortDate(filters.from_date)} al {shortDate(filters.to_date)}.
           </p>
+          <section className="cards">
+            {rows(row(data.stock).summary).map((s) => <article className="metric-card" key="stock">
+              <p>Stock disponible</p><strong>{number(num(s.units))} unidades</strong>
+              <small>Captura: {cutDateTime(row(data.stock).captured_at)}</small>
+            </article>)}
+            {rows(data.sales).map((s) => <article className="metric-card" key={`sales-${s.currency_code}`}>
+              <p>{str(s.currency_code)} · Venta neta del período</p>
+              <strong>{money(num(s.net_sales), str(s.currency_code))}</strong>
+              <small>{number(num(s.units))} unidades netas</small>
+            </article>)}
+            {rows(data.last_purchases).map((p) => <article className="metric-card" key={`buy-${p.currency_code}`}>
+              <p>{str(p.currency_code)} · Última compra vigente</p>
+              <strong>{money(num(p.unit_cost), str(p.currency_code))} / u</strong>
+              <small>{shortDate(p.calendar_date)} · {str(p.supplier)} · {number(num(p.quantity))} unidades</small>
+            </article>)}
+          </section>
           <Table
             title="Indicadores"
             items={rows(data.sales)}

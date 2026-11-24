@@ -151,14 +151,22 @@ def create_session(
 @router.get("/session")
 def get_session(
     request: Request, session: Annotated[Session, Depends(get_db_session)]
-) -> dict[str, bool]:
+) -> dict[str, bool | str]:
     try:
         require_dashboard_session(request, session)
     except HTTPException as error:
         if error.status_code == status.HTTP_401_UNAUTHORIZED:
             return {"authenticated": False}
         raise
-    return {"authenticated": True}
+    result: dict[str, bool | str] = {"authenticated": True}
+    daily_url = urlsplit(get_settings().daily_report_url or "")
+    if (
+        daily_url.scheme == "https" and daily_url.hostname and daily_url.username is None
+        and daily_url.password is None and daily_url.path in {"", "/"}
+        and not daily_url.query and not daily_url.fragment
+    ):
+        result["daily_report_url"] = daily_url.geturl().rstrip("/") + "/"
+    return result
 
 
 @router.delete("/session", status_code=status.HTTP_204_NO_CONTENT)

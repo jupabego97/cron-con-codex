@@ -79,3 +79,55 @@
   .purchase-actions { display: grid; grid-template-columns: 1fr; }
   .exception-card > summary { align-items: flex-start; }
 }
+.dashboard-nav, .dashboard-subnav, .view-switch {
+  display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+}
+.dashboard-nav {
+  margin: 0 0 12px; padding: 6px; border-radius: 12px;
+  background: #101a2d; border: 1px solid #344566;
+}
+.dashboard-nav button, .dashboard-nav a, .dashboard-subnav button, .view-switch button {
+  text-decoration: none; color: #d7e2f8; background: transparent;
+  border: 1px solid transparent; padding: 8px 11px; border-radius: 7px;
+  min-height: 38px; font-size: .88rem; font-weight: 650;
+}
+.dashboard-nav button[aria-current], .dashboard-subnav button[aria-current],
+.view-switch button[aria-pressed="true"] {
+  color: #fff; background: #314a7b; border-color: #536b91;
+}
+.dashboard-nav .reponer-link {
+  margin-left: auto; background: #78f3d3; color: #0b1220;
+  display: inline-flex; align-items: center; font-weight: 800;
+}
+.dashboard-subnav { margin-bottom: 14px; }
+.view-switch { margin: 14px 0 18px; }
+.view-switch button { border-color: #344566; }
+.dashboard-cut { color: #c7d4ea; font-size: .85rem; margin: 12px 0; }
+.dashboard-cut.warning { color: #ffe0a0; }
+.advanced-filters { flex-basis: 100%; margin-top: 0; }
+.filter-fields { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; margin-top: 10px; }
+.saved-views-panel { padding: 8px 2px 0; }
+.pulse-heading { margin: 24px 0; align-items: center; }
+.pulse-heading h2 { margin-top: 0; }
+.pulse-cards { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.pulse-actions { list-style: none; padding: 0; display: grid; gap: 8px; }
+.pulse-actions li {
+  background: #101a2d; border: 1px solid #344566; border-radius: 9px;
+  padding: 8px 12px; display: flex; justify-content: space-between; align-items: center; gap: 10px;
+}
+.detail-link {
+  border: 0; padding: 3px 0; background: transparent;
+  color: #a8ffe6; font: inherit; text-align: left; text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.secondary-link { color: #a8ffe6; font-weight: 650; text-underline-offset: 3px; }
+@media (max-width: 850px) {
+  .pulse-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 700px) {
+  .dashboard-nav .reponer-link { margin-left: 0; }
+  .advanced-filters, .filter-scope { grid-column: 1 / -1; }
+  .filter-fields { display: grid; grid-template-columns: 1fr 1fr; }
+  .pulse-cards .metric-card { padding: 12px; }
+  .pulse-cards .metric-card strong { font-size: clamp(1rem, 4vw, 1.55rem); overflow-wrap: anywhere; }
+}

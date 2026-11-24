@@ -16,3 +16,19 @@ export function number(value: number | string | null | undefined): string {
 export function percent(value: number | string | null | undefined): string {
   return value == null || !Number.isFinite(Number(value)) ? "—" : `${number(value)}%`;
 }
+
+export function cutDateTime(value: unknown): string {
+  if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) return "fecha no disponible";
+  return new Intl.DateTimeFormat("es-CO", {
+    timeZone: "America/Bogota", dateStyle: "long", timeStyle: "short",
+  }).format(new Date(value));
+}
+
+export function shortDate(value: unknown): string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return "—";
+  const date = new Date(value + "T00:00:00Z");
+  if (!Number.isFinite(date.getTime())) return "—";
+  return new Intl.DateTimeFormat("es-CO", {
+    timeZone: "UTC", day: "numeric", month: "short", year: "numeric",
+  }).format(date);
+}

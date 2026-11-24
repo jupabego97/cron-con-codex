@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Pulso del negocio</title>
+    <link rel="stylesheet" href="/assets/pulse.css">
+    <script src="/assets/pulse.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <p class="eyebrow">CONTROL DEL NEGOCIO · CORTE NOCTURNO</p>
+          <h1>Pulso del negocio</h1>
+          <p id="cutoff" role="status">Cargando el último corte…</p>
+        </div>
+        <nav aria-label="Accesos">
+          <a class="button primary" href="/">Reponer</a>
+          <a id="operations" class="button" hidden>Abrir tablero operativo</a>
+        </nav>
+      </header>
+      <p id="warning" class="warning" role="status" hidden></p>
+      <div id="report" hidden>
+        <section aria-labelledby="month-title">
+          <h2 id="month-title">Cómo va el mes</h2>
+          <p id="period" class="muted"></p>
+          <a id="sales-detail" hidden>Explorar ventas de este período</a>
+          <div id="sales"></div>
+        </section>
+        <section aria-labelledby="action-title">
+          <h2 id="action-title">Qué necesita atención</h2>
+          <p class="muted">Pendientes al corte y señales del inventario en los últimos 90 días.</p>
+          <ul id="attention"></ul>
+        </section>
+      </div>
+    </main>
+  </body>
+</html>

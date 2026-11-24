@@ -2,6 +2,7 @@
 """Product identity, commercial lifecycle, and traceable product drill-down."""
 
 from dataclasses import replace
+from datetime import date
 
 from app.core.business_time import business_today
 from app.services.analytics_queries import AnalyticsFilters, AnalyticsQueryService
@@ -67,6 +68,24 @@ class ProductWorkspaceService(OperationsRepository):
           ORDER BY d.calendar_date DESC,f.document_alegra_id DESC LIMIT 50""",
             purchase_params,
         )
+        last_where, last_params = analytics._fact_where(
+            AnalyticsFilters(
+                date(1, 1, 1), business_today(), currency=filters.currency, product_key=key,
+                warehouse_key=filters.warehouse_key, metric_scope="commercial",
+            ),
+            alias="f", allow_seller=False, allow_status=True,
+        )
+        last_purchases = self.rows(
+            f"""SELECT DISTINCT ON (f.currency_code) f.currency_code,d.calendar_date,
+              c.name AS supplier,f.document_alegra_id,sum(f.quantity) quantity,
+              sum(f.purchase_amount)/NULLIF(sum(f.quantity),0) unit_cost
+            FROM fact_purchase_line f JOIN dim_date d ON d.date_key=f.date_key
+            LEFT JOIN dim_contact c ON c.tenant_id=f.tenant_id AND c.key=f.provider_key
+            WHERE {last_where} AND f.quantity>0
+            GROUP BY f.currency_code,d.calendar_date,c.name,f.document_alegra_id
+            ORDER BY f.currency_code,d.calendar_date DESC,f.document_alegra_id DESC""",
+            last_params,
+        )
         availability = self.rows(
             """SELECT a.observed_on,a.sample_count,a.positive_samples,
           a.last_quantity,a.captured_at FROM product_daily_availability a
@@ -79,9 +98,10 @@ class ProductWorkspaceService(OperationsRepository):
         return {
             "profile": profile,
             "sales": analytics._sales_kpis(scoped),
-            "stock": analytics.inventory(scoped).get("snapshot"),
+            "stock": analytics._inventory_snapshot(scoped),
             "documents": documents,
             "purchases": purchases,
+            "last_purchases": last_purchases,
             "availability": availability,
             "document_page": {
                 "offset": offset,

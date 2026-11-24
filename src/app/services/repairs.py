@@ -19,7 +19,8 @@ TRANSITIONS = {
 
 
 class RepairService(OperationsRepository):
-    def list(self, filters, *, query: str = "", offset: int = 0) -> dict:
+    def list(self, filters, *, query: str = "", offset: int = 0, view: str = "history") -> dict:
+        today = business_today()
         items = self.rows(
             """SELECT j.*,COALESCE(p.cost,0) parts_cost,
           CASE WHEN j.status='delivered' AND j.costs_complete AND j.charged_amount IS NOT NULL AND j.labour_cost IS NOT NULL
@@ -30,25 +31,35 @@ class RepairService(OperationsRepository):
             SELECT tenant_id,repair_id,sum(quantity*unit_cost) cost FROM repair_parts
             WHERE tenant_id=:tenant_id GROUP BY tenant_id,repair_id
           ) p ON p.tenant_id=j.tenant_id AND p.repair_id=j.id
-          WHERE j.tenant_id=:tenant_id AND j.received_on BETWEEN :from_date AND :to_date
+          WHERE j.tenant_id=:tenant_id
+            AND ((:view='history' AND j.received_on BETWEEN :from_date AND :to_date)
+              OR (:view='open' AND j.status NOT IN ('delivered','cancelled'))
+              OR (:view='overdue' AND j.status NOT IN ('delivered','cancelled') AND j.promised_on<:today)
+              OR (:view='approval' AND j.status='awaiting_approval')
+              OR (:view='ready' AND j.status='ready'))
             AND (CAST(:currency AS text) IS NULL OR j.currency_code=:currency)
             AND (j.customer_name ILIKE :q OR j.device_description ILIKE :q OR COALESCE(j.serial_number,'') ILIKE :q)
-          ORDER BY j.received_on DESC,j.id LIMIT 50 OFFSET :offset""",
+          ORDER BY CASE WHEN :view<>'history' THEN j.promised_on END NULLS LAST,
+            j.received_on DESC,j.id LIMIT 50 OFFSET :offset""",
             {
                 "from_date": filters.from_date,
                 "to_date": filters.to_date,
                 "q": f"%{query}%",
                 "offset": offset,
                 "currency": filters.currency,
+                "view": view,
+                "today": today,
             },
         )
         queue = self.one(
             """SELECT count(*) FILTER(WHERE status NOT IN ('delivered','cancelled')) open_jobs,
           count(*) FILTER(WHERE status='awaiting_approval') awaiting_approval,
+          count(*) FILTER(WHERE status='ready') ready,
           count(*) FILTER(WHERE status NOT IN ('delivered','cancelled') AND promised_on<:today) overdue,
           count(*) FILTER(WHERE warranty_parent_id IS NOT NULL) warranty_returns
-          FROM repair_jobs WHERE tenant_id=:tenant_id""",
-            {"today": business_today()},
+          FROM repair_jobs WHERE tenant_id=:tenant_id
+            AND (CAST(:currency AS text) IS NULL OR currency_code=:currency)""",
+            {"today": today, "currency": filters.currency},
         )
         metrics = self.rows(
             """SELECT j.currency_code,count(*) delivered_jobs,

@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
@@ -16,6 +17,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
+from app.domain.business_pulse import BusinessPulse
 from app.domain.daily_report import (
     EVENT_BATCH_SIZE,
     MAX_EVENT_BYTES,
@@ -34,6 +36,11 @@ CREATE TABLE IF NOT EXISTS report (
 CREATE TABLE IF NOT EXISTS inbox (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   payload_hash TEXT UNIQUE NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pulse (
+  id INTEGER PRIMARY KEY CHECK (id=1),
+  generated_at TEXT NOT NULL,
   payload TEXT NOT NULL
 );
 """
@@ -63,11 +70,23 @@ class InboxAck(BaseModel):
 
 
 def create_app(
-    *, state_path: Path, password: str, publish_token: str, webhook_token: str, tenant_slug: str
+    *,
+    state_path: Path,
+    password: str,
+    publish_token: str,
+    webhook_token: str,
+    tenant_slug: str,
+    dashboard_url: str | None = None,
 ) -> FastAPI:
     if min(len(password), len(webhook_token)) < 16 or len(publish_token) < 32:
         raise ValueError("Daily report requires strong credentials")
     auth = HTTPBasic(realm="Reponer", auto_error=False)
+    if dashboard_url:
+        url = urlsplit(dashboard_url)
+        if url.scheme != "https" or not url.hostname or url.username or url.password:
+            raise ValueError("DASHBOARD_OPERATIONS_URL must be an HTTPS dashboard URL")
+        if url.path not in {"", "/"} or url.query or url.fragment:
+            raise ValueError("DASHBOARD_OPERATIONS_URL must be a site root")
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -116,9 +135,16 @@ def create_app(
     def index() -> FileResponse:
         return FileResponse(ASSETS / "index.html")
 
+    @app.get("/pulso", dependencies=[Depends(reader)])
+    def pulse_page() -> FileResponse:
+        return FileResponse(ASSETS / "pulse.html")
+
     @app.get("/assets/{name}")
     def asset(name: str) -> FileResponse:
-        media_types = {"report.js": "text/javascript", "report.css": "text/css"}
+        media_types = {
+            "report.js": "text/javascript", "report.css": "text/css",
+            "pulse.js": "text/javascript", "pulse.css": "text/css",
+        }
         if name not in media_types:
             raise HTTPException(404)
         return FileResponse(ASSETS / name, media_type=media_types[name])
@@ -135,9 +161,16 @@ def create_app(
     def get_status() -> dict:
         with connect(state_path) as connection:
             row = connection.execute("SELECT payload FROM report WHERE id=1").fetchone()
+            pulse = connection.execute(
+                "SELECT json_extract(payload,'$.as_of_date') FROM pulse WHERE id=1"
+            ).fetchone()
             through = connection.execute("SELECT coalesce(max(id),0) FROM inbox").fetchone()[0]
         report = json.loads(row[0]) if row else {}
-        return {"as_of_date": report.get("as_of_date"), "through": through}
+        return {
+            "as_of_date": report.get("as_of_date"),
+            "pulse_as_of_date": pulse[0] if pulse else None,
+            "through": through,
+        }
 
     def store_report(report: DailyReport) -> bool:
         with connect(state_path) as connection:
@@ -161,6 +194,38 @@ def create_app(
             raise HTTPException(422, "Formato de informe inválido") from None
         if not await run_in_threadpool(store_report, report):
             raise HTTPException(409, "Ya existe un informe más reciente")
+        return Response(status_code=204)
+
+    @app.get("/pulse.json", dependencies=[Depends(reader)])
+    def get_pulse() -> dict:
+        with connect(state_path) as connection:
+            row = connection.execute("SELECT payload FROM pulse WHERE id=1").fetchone()
+        if row is None:
+            raise HTTPException(404, "Aún no se ha publicado el primer Pulso")
+        return {**json.loads(row[0]), "dashboard_url": dashboard_url}
+
+    def store_pulse(pulse: BusinessPulse) -> bool:
+        with connect(state_path) as connection:
+            updated = connection.execute(
+                """INSERT INTO pulse(id,generated_at,payload) VALUES(1,?,?)
+                   ON CONFLICT(id) DO UPDATE SET generated_at=excluded.generated_at,
+                     payload=excluded.payload WHERE excluded.generated_at >= pulse.generated_at""",
+                (
+                    pulse.generated_at.astimezone(UTC).isoformat(timespec="microseconds"),
+                    pulse.model_dump_json(),
+                ),
+            )
+            return updated.rowcount == 1
+
+    @app.put("/internal/pulse", dependencies=[Depends(writer)], status_code=204)
+    async def publish_pulse(request: Request) -> Response:
+        body = await bounded_body(request, 64 * 1024)
+        try:
+            pulse = BusinessPulse.model_validate_json(body)
+        except ValidationError:
+            raise HTTPException(422, "Formato de Pulso inválido") from None
+        if not await run_in_threadpool(store_pulse, pulse):
+            raise HTTPException(409, "Ya existe un Pulso más reciente")
         return Response(status_code=204)
 
     def persist_event(payload_hash: str, body: str) -> bool:
@@ -228,4 +293,5 @@ def create_from_env() -> FastAPI:
         publish_token=os.environ["DAILY_REPORT_PUBLISH_TOKEN"],
         webhook_token=os.environ["ALEGRA_WEBHOOK_SECRET"],
         tenant_slug=os.environ["DAILY_REPORT_TENANT_SLUG"],
+        dashboard_url=os.environ.get("DASHBOARD_OPERATIONS_URL"),
     )

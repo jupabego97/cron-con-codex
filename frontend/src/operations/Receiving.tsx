@@ -26,12 +26,17 @@ const stages = [
   ["cancelled", "Cancelado"],
 ];
 
-export default function Receiving() {
+const views = [["pending", "Pendientes de recibir"], ["overdue", "Vencidos"], ["all", "Todos"]];
+
+export default function Receiving({ view, changeView }: {
+  view: string; changeView: (view: string) => void;
+}) {
+  const active = views.some(([key]) => key === view) ? view : "pending";
   const [q, setQ] = useState("");
   const [offset, setOffset] = useState(0);
   const [selected, setSelected] = useState("");
   const resource = useResource<Row>(
-    `/operations/orders?q=${encodeURIComponent(q)}&offset=${offset}`,
+    `/operations/orders?q=${encodeURIComponent(q)}&offset=${offset}&view=${active}`,
   );
   const mutation = useMutation();
   return (
@@ -41,6 +46,12 @@ export default function Receiving() {
         Control físico complementario. Registra además las compras y existencias
         en Alegra; esta pantalla no mueve stock ni crea facturas.
       </p>
+      <nav className="view-switch" aria-label="Vistas de pedidos">
+        {views.map(([key, label]) => <button type="button" key={key}
+          aria-pressed={active === key} onClick={() => {
+            setOffset(0); setSelected(""); changeView(key);
+          }}>{label}</button>)}
+      </nav>
       <label>
         Buscar proveedor o pedido
         <input
@@ -53,7 +64,7 @@ export default function Receiving() {
       </label>
       <State {...resource} />
       <Table
-        title="Órdenes de Alegra"
+        title={views.find(([key]) => key === active)?.[1] || "Órdenes de Alegra"}
         items={rows(resource.data?.items)}
         columns={[
           [

@@ -1,9 +1,9 @@
 # ruff: noqa: E501
 """Operational health and a small, actionable daily workspace."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import date, timedelta
 
-from app.core.business_time import business_today
+from app.core.business_time import business_today, nightly_data_is_stale
 from app.services.operations_repository import OperationsRepository
 
 
@@ -21,13 +21,12 @@ class OperationsHealthService(OperationsRepository):
           WHERE tenant_id=:tenant_id ORDER BY started_at DESC LIMIT 1""")
         backup = self.one("""SELECT verified_at,details FROM backup_verifications
           WHERE tenant_id=:tenant_id ORDER BY verified_at DESC LIMIT 1""")
-        now = datetime.now(UTC)
         warnings = []
         for name, run in (("Inventario", snapshot), ("Mart", mart)):
             if not run or run["status"] != "succeeded" or not run["finished_at"]:
                 warnings.append(f"{name}: sin última ejecución exitosa")
-            elif now - run["finished_at"] > timedelta(hours=8):
-                warnings.append(f"{name}: ejecución anterior a 8 horas")
+            elif nightly_data_is_stale(run["finished_at"]):
+                warnings.append(f"{name}: falta el corte nocturno esperado")
         if any(item["status"] == "failed" and item["count"] for item in queue):
             warnings.append("Hay webhooks fallidos que requieren revisión")
         if not backup:
@@ -71,17 +70,20 @@ class OperationsHealthService(OperationsRepository):
         self.session.commit()
         return {"id": event_id, "status": "retry_wait"}
 
-    def today(self) -> dict:
-        today = business_today()
+    def today(
+        self, *, as_of: date | None = None, include_status: bool = True,
+        include_products: bool = True,
+    ) -> dict:
+        today = as_of or business_today()
         repairs = self.rows(
-            """SELECT id,customer_name,device_description,promised_on,status
+            """SELECT id,customer_name,device_description,promised_on,status,count(*) OVER() total_rows
           FROM repair_jobs WHERE tenant_id=:tenant_id
           AND status NOT IN ('delivered','cancelled') AND promised_on<:today
           ORDER BY promised_on,id LIMIT 20""",
             {"today": today},
         )
         orders = self.rows(
-            """SELECT p.alegra_id,p.document_number,p.provider_name,
+            """SELECT p.alegra_id,p.document_number,p.provider_name,count(*) OVER() total_rows,
           COALESCE(t.expected_on,p.delivery_date) expected_on
           FROM purchase_orders p LEFT JOIN purchase_order_tracking t
             ON t.tenant_id=p.tenant_id AND t.order_alegra_id=p.alegra_id
@@ -117,12 +119,12 @@ class OperationsHealthService(OperationsRepository):
             AND ((s.quantity<=0 AND d.units>0) OR (s.quantity>0 AND COALESCE(d.units,0)<=0))
           ORDER BY CASE WHEN s.quantity<=0 THEN 0 ELSE 1 END,d.units DESC NULLS LAST LIMIT 40""",
             {"today": today, "first": today - timedelta(days=90)},
-        )
+        ) if include_products else []
         return {
             "as_of_date": today,
             "products": products,
             "overdue_orders": orders,
             "overdue_repairs": repairs,
-            "data": self.status(),
+            "data": self.status() if include_status else {},
             "scope": "Acciones actuales; demanda comercial de 90 días. Sin venta no significa obsoleto: verifica fecha de introducción y disponibilidad.",
         }

@@ -11,20 +11,30 @@ from app.services.operations_repository import OperationsRepository
 
 
 class ReceivingService(OperationsRepository):
-    def orders(self, *, query: str = "", offset: int = 0) -> dict:
+    def orders(self, *, query: str = "", offset: int = 0, view: str = "all") -> dict:
         rows = self.rows(
             """SELECT po.alegra_id,po.document_number,po.provider_name,
           po.order_date,po.delivery_date,po.currency_code,po.total,
-          COALESCE(t.stage,'pending_confirmation') stage,t.expected_on,
+          COALESCE(t.stage,'pending_confirmation') stage,COALESCE(t.expected_on,po.delivery_date) expected_on,
           count(*) OVER() total_rows
           FROM purchase_orders po LEFT JOIN purchase_order_tracking t
             ON t.tenant_id=po.tenant_id AND t.order_alegra_id=po.alegra_id
           WHERE po.tenant_id=:tenant_id AND po.is_deleted=false
             AND po.status<>'void'
             AND (COALESCE(po.provider_name,'') ILIKE :q OR COALESCE(po.document_number,po.alegra_id) ILIKE :q)
+            AND (:view='all' OR (
+              po.status='open' AND COALESCE(t.stage,'pending_confirmation') NOT IN ('closed','cancelled')
+              AND (:view<>'overdue' OR COALESCE(t.expected_on,po.delivery_date)<:today)
+              AND EXISTS (SELECT 1 FROM purchase_order_lines l WHERE l.tenant_id=po.tenant_id
+                AND l.document_alegra_id=po.alegra_id AND l.quantity>COALESCE((
+                  SELECT sum(r.accepted_quantity) FROM purchase_receipts r
+                  WHERE r.tenant_id=l.tenant_id AND r.order_alegra_id=l.document_alegra_id
+                    AND r.line_number=l.line_number AND r.item_alegra_id IS NOT DISTINCT FROM l.item_alegra_id),0))
+            ))
           ORDER BY CASE WHEN COALESCE(t.stage,'pending_confirmation') IN ('closed','cancelled') THEN 1 ELSE 0 END,
+            CASE WHEN :view<>'all' THEN COALESCE(t.expected_on,po.delivery_date) END NULLS LAST,
             po.order_date DESC,po.alegra_id DESC LIMIT 50 OFFSET :offset""",
-            {"q": f"%{query}%", "offset": offset},
+            {"q": f"%{query}%", "offset": offset, "view": view, "today": business_today()},
         )
         uncertain = self.rows("""SELECT o.id,o.plan_id,o.status,c.name supplier,o.estimated_value
           FROM purchase_plan_orders o JOIN dim_contact c ON c.tenant_id=o.tenant_id AND c.key=o.supplier_key

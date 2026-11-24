@@ -12,6 +12,7 @@ import {
 } from "recharts";
 import { money, number } from "./format";
 type Row = Record<string, string | number | null>;
+const compactNumber = new Intl.NumberFormat("es-CO", { notation: "compact", maximumFractionDigits: 1 });
 
 export default function Chart({
   title,
@@ -82,7 +83,7 @@ export default function Chart({
             <LineChart data={rows}>
               <CartesianGrid stroke="#334866" strokeDasharray="3 3" />
               <XAxis dataKey="label" tick={axis} />
-              <YAxis tick={axis} />
+            <YAxis tick={axis} tickFormatter={(value) => compactNumber.format(value)} />
               <Tooltip {...tooltip} formatter={format} />
               <Line
                 type="monotone"
@@ -97,7 +98,7 @@ export default function Chart({
             <BarChart data={rows}>
               <CartesianGrid stroke="#334866" strokeDasharray="3 3" />
               <XAxis dataKey="label" hide={rows.length > 8} tick={axis} />
-              <YAxis tick={axis} />
+            <YAxis tick={axis} tickFormatter={(value) => compactNumber.format(value)} />
               <Tooltip {...tooltip} formatter={format} />
               <Bar dataKey={dataKey} fill="#91a7ff" radius={[4, 4, 0, 0]} />
             </BarChart>

@@ -11,6 +11,8 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.core.business_time import nightly_data_is_stale
+
 BUSINESS_TIMEZONE = "America/Bogota"
 BUSINESS_OPEN_HOUR = 10
 BUSINESS_CLOSE_HOUR = 20
@@ -157,6 +159,76 @@ class AnalyticsQueryService:
             "series": self._sales_series(filters),
         }
 
+    def period_sales(self, filters: AnalyticsFilters) -> list[dict[str, Any]]:
+        return self._sales_metrics(filters)
+
+    def inventory_attention(
+        self, filters: AnalyticsFilters, *, as_of: date
+    ) -> list[dict[str, Any]]:
+        """Rank review candidates using the latest snapshot and 90 completed days."""
+        clauses = ["f.product_key IS NOT NULL"]
+        params: dict[str, Any] = {"first": as_of - timedelta(days=90), "as_of": as_of}
+        for column, value in (
+            ("product_key", filters.product_key),
+            ("warehouse_key", filters.warehouse_key),
+        ):
+            if value is not None:
+                clauses.append(f"f.{column} = :{column}")
+                params[column] = value
+        if filters.family is not None:
+            clauses.append("COALESCE(p.family_name,'SIN FAMILIA')=:family")
+            params["family"] = filters.family
+        sale_scope = "AND s.warehouse_key=:warehouse_key" if filters.warehouse_key else ""
+        return self._rows(
+            f"""
+            WITH run AS (
+                SELECT r.id FROM inventory_snapshot_runs r
+                WHERE r.tenant_id=:tenant_id AND r.status='succeeded'
+                  AND EXISTS (SELECT 1 FROM fact_inventory_snapshot f
+                              WHERE f.tenant_id=r.tenant_id AND f.snapshot_run_id=r.id)
+                ORDER BY r.finished_at DESC LIMIT 1
+            ), stock AS (
+                SELECT f.product_key, p.name, p.reference, sum(f.quantity_on_hand) AS quantity,
+                       sum(f.inventory_value) AS inventory_value, b.introduced_on,
+                       COALESCE(b.lifecycle,'active') AS lifecycle
+                FROM fact_inventory_snapshot f
+                JOIN dim_product p ON p.key=f.product_key AND p.tenant_id=f.tenant_id
+                LEFT JOIN product_business_profiles b
+                  ON b.tenant_id=f.tenant_id AND b.product_key=p.key
+                WHERE f.tenant_id=:tenant_id AND f.snapshot_run_id=(SELECT id FROM run)
+                  AND NOT p.is_deleted AND {" AND ".join(clauses)}
+                GROUP BY f.product_key,p.name,p.reference,b.introduced_on,b.lifecycle
+            ), demand AS (
+                SELECT s.product_key, sum(s.quantity) AS units_90d,
+                       count(*) FILTER (WHERE s.document_type='invoice' AND s.quantity>0) AS sales_lines
+                FROM fact_sales_line s JOIN dim_date d ON d.date_key=s.date_key
+                JOIN stock ON stock.product_key=s.product_key
+                WHERE s.tenant_id=:tenant_id AND NOT s.is_deleted
+                  AND s.document_status IN ('open','closed')
+                  AND d.calendar_date>=:first AND d.calendar_date<:as_of {sale_scope}
+                GROUP BY s.product_key
+            ), flagged AS (
+                SELECT stock.*, COALESCE(demand.units_90d,0) AS units_90d,
+                       CASE WHEN quantity<0 THEN 'negative'
+                         WHEN lifecycle='active' AND quantity=0 AND demand.units_90d>0 THEN 'stockout'
+                         WHEN quantity>0 AND COALESCE(demand.sales_lines,0)=0
+                              AND (introduced_on IS NULL OR introduced_on<=:first) THEN 'idle'
+                       END AS kind
+                FROM stock LEFT JOIN demand USING (product_key)
+            ), ranked AS (
+                SELECT *, count(*) OVER (PARTITION BY kind) AS total_rows,
+                       sum(inventory_value) OVER (PARTITION BY kind) AS total_value,
+                       row_number() OVER (PARTITION BY kind ORDER BY
+                           CASE WHEN kind='idle' THEN inventory_value END DESC NULLS LAST,
+                           CASE WHEN kind='stockout' THEN units_90d END DESC NULLS LAST,
+                           quantity, product_key) AS rank
+                FROM flagged WHERE kind IS NOT NULL
+            )
+            SELECT * FROM ranked WHERE rank<=15 ORDER BY kind,rank
+            """,
+            params,
+        )
+
     def sales(self, filters: AnalyticsFilters) -> dict[str, Any]:
         return {
             "summary": self._sales_metrics(filters),
@@ -188,8 +260,8 @@ class AnalyticsQueryService:
                 filters,
                 joins="LEFT JOIN dim_product p ON p.key = f.product_key",
                 dimension_select="COALESCE(p.name, 'Sin producto') AS product, "
-                "p.reference, COALESCE(p.family_name, 'SIN FAMILIA') AS family",
-                group_by="p.name, p.reference, COALESCE(p.family_name, 'SIN FAMILIA')",
+                "p.key AS product_key, p.reference, COALESCE(p.family_name, 'SIN FAMILIA') AS family",
+                group_by="p.key, p.name, p.reference, COALESCE(p.family_name, 'SIN FAMILIA')",
             ),
             "seller_detail": self._sales_detail(
                 filters,
@@ -533,6 +605,8 @@ class AnalyticsQueryService:
                 SELECT COALESCE(p.name, 'Sin producto') AS product,
                        COALESCE(p.family_name, 'SIN FAMILIA') AS family,
                        COALESCE(c.name, 'Sin proveedor') AS supplier,
+                       p.key AS product_key,
+                       p.reference,
                        {currency} AS currency_code,
                        COALESCE(sum(f.purchase_amount), 0) AS purchase_amount,
                        COALESCE(sum(f.quantity), 0) AS units,
@@ -544,12 +618,13 @@ class AnalyticsQueryService:
                 LEFT JOIN dim_product p ON p.key = f.product_key
                 LEFT JOIN dim_contact c ON c.key = f.provider_key
                 WHERE {where}
-                GROUP BY product, family, supplier, {currency}
+                GROUP BY product, family, supplier, p.key, p.reference, {currency}
                 ORDER BY purchase_amount DESC
                 LIMIT 200
                 """,
                 params,
             ),
+            "supplier_last_costs": self.supplier_last_costs(filters) if filters.provider_key else [],
             "price_variations": self._rows(
                 f"""
                 SELECT COALESCE(p.name, 'Sin producto') AS product,
@@ -576,6 +651,35 @@ class AnalyticsQueryService:
             ),
         }
 
+    def supplier_last_costs(self, filters: AnalyticsFilters) -> list[dict[str, Any]]:
+        """Compare the last two costed purchase documents, not lines or currencies."""
+        where, params = self._fact_where(
+            replace(filters, from_date=date(1, 1, 1)),
+            alias="f", allow_seller=False, allow_status=True, allow_provider=True,
+        )
+        return self._rows(
+            f"""
+            WITH bills AS (
+                SELECT f.product_key, f.currency_code, f.document_alegra_id, d.calendar_date,
+                       sum(f.unit_cost*f.quantity) / NULLIF(sum(f.quantity),0) AS unit_cost
+                FROM fact_purchase_line f JOIN dim_date d ON d.date_key=f.date_key
+                WHERE {where} AND f.product_key IS NOT NULL AND f.quantity>0 AND f.unit_cost>0
+                GROUP BY f.product_key,f.currency_code,f.document_alegra_id,d.calendar_date
+            ), ranked AS (
+                SELECT *, row_number() OVER (PARTITION BY product_key,currency_code
+                    ORDER BY calendar_date DESC, document_alegra_id DESC) AS rank
+                FROM bills
+            )
+            SELECT product_key, currency_code,
+                   max(calendar_date) FILTER (WHERE rank=1) AS last_cost_date,
+                   max(unit_cost) FILTER (WHERE rank=1) AS last_unit_cost,
+                   max(calendar_date) FILTER (WHERE rank=2) AS previous_cost_date,
+                   max(unit_cost) FILTER (WHERE rank=2) AS previous_unit_cost
+            FROM ranked WHERE rank<=2 GROUP BY product_key,currency_code
+            """,
+            params,
+        )
+
     def payments(self, filters: AnalyticsFilters) -> dict[str, Any]:
         where, params = self._fact_where(
             filters,
@@ -586,10 +690,16 @@ class AnalyticsQueryService:
             allow_warehouse=False,
             allow_family=False,
         )
+        flow = """
+                    COALESCE(sum(f.amount) FILTER (WHERE lower(f.payment_type) IN ('in','income')),0) AS receipts,
+                    COALESCE(sum(f.amount) FILTER (WHERE lower(f.payment_type) IN ('out','expense','outcome')),0) AS outflows,
+                    count(*) FILTER (WHERE lower(COALESCE(f.payment_type,'')) NOT IN
+                      ('in','income','out','expense','outcome')) AS unclassified
+        """
         return {
             "summary": self._rows(
                 f"""
-                SELECT f.currency_code, COALESCE(sum(f.amount), 0) AS amount, count(*) AS payments
+                SELECT f.currency_code, COALESCE(sum(f.amount), 0) AS amount, count(*) AS payments, {flow}
                 FROM fact_payment f JOIN dim_date d ON d.date_key = f.date_key
                 WHERE {where} GROUP BY f.currency_code ORDER BY f.currency_code
                 """,
@@ -598,7 +708,7 @@ class AnalyticsQueryService:
             "series": self._rows(
                 f"""
                 SELECT date_trunc('month', d.calendar_date)::date AS period, f.currency_code,
-                       COALESCE(sum(f.amount), 0) AS amount
+                       COALESCE(sum(f.amount), 0) AS amount, {flow}
                 FROM fact_payment f JOIN dim_date d ON d.date_key = f.date_key
                 WHERE {where} GROUP BY period, f.currency_code ORDER BY period, f.currency_code
                 """,
@@ -636,6 +746,9 @@ class AnalyticsQueryService:
         )
         return {
             "snapshot": self._inventory_snapshot(filters),
+            "attention": self.inventory_attention(
+                filters, as_of=datetime.now(ZoneInfo(BUSINESS_TIMEZONE)).date()
+            ),
             "summary": self._rows(
                 f"""
                 SELECT f.movement_direction AS label, COALESCE(sum(f.quantity_delta), 0) AS quantity
@@ -702,10 +815,11 @@ class AnalyticsQueryService:
                 params,
             ),
             "recent_customers": self._rows(
-                f"""SELECT COALESCE(c.name,'Sin cliente') AS label, max(d.calendar_date) AS last_purchase,
+                f"""SELECT COALESCE(c.name,'Sin cliente') AS label, f.currency_code, max(d.calendar_date) AS last_purchase,
                 COALESCE(sum(f.net_sales_amount),0) AS amount
                 FROM fact_sales_line f JOIN dim_date d ON d.date_key=f.date_key LEFT JOIN dim_contact c ON c.key=f.contact_key
-                WHERE {where} GROUP BY label ORDER BY last_purchase DESC LIMIT 20""",
+                WHERE {where} AND f.document_type='invoice'
+                GROUP BY f.contact_key,label,f.currency_code ORDER BY last_purchase DESC, label LIMIT 20""",
                 params,
             ),
         }
@@ -2037,37 +2151,24 @@ class AnalyticsQueryService:
         }
 
     def alerts(self) -> dict[str, Any]:
-        run = self._one("""SELECT r.id FROM inventory_snapshot_runs r
-            WHERE r.tenant_id=:tenant_id AND r.status='succeeded'
-              AND EXISTS (SELECT 1 FROM fact_inventory_snapshot f
-                          WHERE f.tenant_id=r.tenant_id AND f.snapshot_run_id=r.id)
-            ORDER BY r.finished_at DESC LIMIT 1""")
-        if run is None:
-            return {"summary": [], "stockouts": [], "negative_stock": [], "slow_stock": []}
-        params = {"snapshot_run_id": run["id"]}
+        today = datetime.now(ZoneInfo(BUSINESS_TIMEZONE)).date()
+        attention = self.inventory_attention(AnalyticsFilters(today, today), as_of=today)
+        stockouts = [row for row in attention if row["kind"] == "stockout"]
+        negative = [row for row in attention if row["kind"] == "negative"]
+        idle = [row for row in attention if row["kind"] == "idle"]
         return {
-            "summary": self._rows(
-                """SELECT 'Agotados con venta reciente' AS label, count(*) AS count FROM (
-                SELECT f.product_key FROM fact_inventory_snapshot f WHERE f.tenant_id=:tenant_id AND f.snapshot_run_id=:snapshot_run_id
-                GROUP BY f.product_key HAVING sum(f.quantity_on_hand)<=0) stock
-                JOIN fact_sales_line s ON s.tenant_id=:tenant_id AND s.product_key=stock.product_key
-                JOIN dim_date d ON d.date_key=s.date_key WHERE s.is_deleted=false AND d.calendar_date>=current_date-interval '90 days'""",
-                params,
-            ),
-            "stockouts": self._rows(
-                """SELECT COALESCE(p.name,'Sin producto') AS label, COALESCE(sum(f.quantity_on_hand),0) AS quantity
-                FROM fact_inventory_snapshot f LEFT JOIN dim_product p ON p.key=f.product_key
-                WHERE f.tenant_id=:tenant_id AND f.snapshot_run_id=:snapshot_run_id GROUP BY label HAVING sum(f.quantity_on_hand)<=0
-                ORDER BY quantity LIMIT 50""",
-                params,
-            ),
-            "negative_stock": self._rows(
-                """SELECT COALESCE(p.name,'Sin producto') AS label, COALESCE(sum(f.quantity_on_hand),0) AS quantity
-                FROM fact_inventory_snapshot f LEFT JOIN dim_product p ON p.key=f.product_key
-                WHERE f.tenant_id=:tenant_id AND f.snapshot_run_id=:snapshot_run_id GROUP BY label HAVING sum(f.quantity_on_hand)<0 ORDER BY quantity LIMIT 50""",
-                params,
-            ),
-            "slow_stock": self._stock_without_sales(params),
+            "summary": [
+                {"label": label, "count": rows[0]["total_rows"]}
+                for label, rows in (
+                    ("Agotados con venta reciente", stockouts),
+                    ("Inventario negativo", negative),
+                    ("Referencias con stock sin venta reciente", idle),
+                )
+                if rows
+            ],
+            "stockouts": [{**row, "label": row["name"]} for row in stockouts],
+            "negative_stock": [{**row, "label": row["name"]} for row in negative],
+            "slow_stock": [{**row, "label": row["name"]} for row in idle],
         }
 
     def _stock_coverage(self) -> list[dict[str, Any]]:
@@ -2305,15 +2406,6 @@ class AnalyticsQueryService:
             ),
         }
 
-    def _stock_without_sales(self, params: dict[str, Any]) -> list[dict[str, Any]]:
-        return self._rows(
-            """SELECT COALESCE(p.name,'Sin producto') AS label,sum(f.quantity_on_hand) AS quantity
-          FROM fact_inventory_snapshot f LEFT JOIN dim_product p ON p.key=f.product_key WHERE f.tenant_id=:tenant_id AND f.snapshot_run_id=:snapshot_run_id
-          AND NOT EXISTS (SELECT 1 FROM fact_sales_line s JOIN dim_date d ON d.date_key=s.date_key WHERE s.tenant_id=f.tenant_id AND s.product_key=f.product_key AND s.is_deleted=false AND d.calendar_date>=current_date-interval '90 days')
-          GROUP BY label HAVING sum(f.quantity_on_hand)>0 ORDER BY quantity DESC LIMIT 30""",
-            params,
-        )
-
     def _inventory_snapshot(self, filters: AnalyticsFilters) -> dict[str, Any]:
         run = self._one(
             """
@@ -2340,13 +2432,21 @@ class AnalyticsQueryService:
         if filters.warehouse_key is not None:
             clauses.append("f.warehouse_key = :warehouse_key")
             params["warehouse_key"] = filters.warehouse_key
+        if filters.family is not None:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM dim_product p WHERE p.key=f.product_key "
+                "AND p.tenant_id=f.tenant_id AND COALESCE(p.family_name,'SIN FAMILIA')=:family)"
+            )
+            params["family"] = filters.family
         where = " AND ".join(clauses)
         return {
             "captured_at": run["finished_at"],
             "summary": self._rows(
                 f"""
-                SELECT count(*) AS products, COALESCE(sum(f.quantity_on_hand), 0) AS units,
-                       COALESCE(sum(f.inventory_value), 0) AS inventory_value
+                SELECT count(DISTINCT f.product_key) AS products,
+                       COALESCE(sum(f.quantity_on_hand), 0) AS units,
+                       sum(f.inventory_value) AS inventory_value,
+                       count(*) FILTER (WHERE f.unit_cost IS NULL) AS observations_without_cost
                 FROM fact_inventory_snapshot f WHERE {where}
                 HAVING count(*) > 0
                 """,
@@ -2374,7 +2474,8 @@ class AnalyticsQueryService:
             ),
             "items": self._rows(
                 f"""
-                SELECT COALESCE(p.name, 'Sin producto') AS product, COALESCE(w.name, 'Sin bodega') AS warehouse,
+                SELECT f.product_key,p.reference,COALESCE(p.name, 'Sin producto') AS product,
+                       COALESCE(w.name, 'Sin bodega') AS warehouse,
                        f.quantity_on_hand, f.unit_cost, f.inventory_value
                 FROM fact_inventory_snapshot f
                 LEFT JOIN dim_product p ON p.key = f.product_key
@@ -2386,15 +2487,12 @@ class AnalyticsQueryService:
         }
 
     def refresh_status(self) -> dict[str, Any]:
-        return self._one(
+        result = self._one(
             """
             SELECT mart.id, mart.status, mart.started_at, mart.finished_at,
                    mart.records_written, mart.error_message,
-                   (mart.finished_at IS NULL OR mart.finished_at < now() - interval '2 hours') AS is_stale,
                    cost.id AS cost_run_id, cost.status AS cost_status,
-                   cost.finished_at AS cost_finished_at,
-                   COALESCE(cost.finished_at IS NULL OR cost.finished_at < now() - interval '2 hours', true)
-                     AS cost_is_stale
+                   cost.finished_at AS cost_finished_at
             FROM mart_refresh_runs mart
             LEFT JOIN LATERAL (
               SELECT cost_run.id, cost_run.status, cost_run.finished_at
@@ -2405,13 +2503,23 @@ class AnalyticsQueryService:
             WHERE mart.tenant_id = :tenant_id AND mart.status = 'succeeded'
             ORDER BY mart.started_at DESC LIMIT 1
             """
-        ) or {"status": "never_run", "is_stale": True}
+        )
+        if result is None:
+            return {"status": "never_run", "is_stale": True}
+        return {
+            **result,
+            "is_stale": nightly_data_is_stale(result["finished_at"]),
+            "cost_is_stale": result["cost_status"] not in {"succeeded", "skipped"}
+            or nightly_data_is_stale(result["cost_finished_at"]),
+        }
 
     def _sales_metrics(self, filters: AnalyticsFilters) -> list[dict[str, Any]]:
         where, params = self._fact_where(filters, alias="f", allow_seller=True, allow_status=True)
         return self._rows(
             f"""
             SELECT f.currency_code, COALESCE(sum(f.net_sales_amount), 0) AS net_sales,
+                   COALESCE(sum(f.net_sales_amount) FILTER (WHERE f.document_type='invoice'), 0) AS invoice_sales,
+                   abs(COALESCE(sum(f.net_sales_amount) FILTER (WHERE f.document_type='credit_note'), 0)) AS credit_note_amount,
                    COALESCE(sum(f.quantity), 0) AS units,
                    count(DISTINCT (f.document_type, f.document_alegra_id)) AS documents,
                    count(DISTINCT f.document_alegra_id) FILTER (WHERE f.document_type='invoice') AS invoice_documents,

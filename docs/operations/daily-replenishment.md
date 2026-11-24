@@ -28,6 +28,35 @@ publicación. El lector conserva la última edición y avisa cuando supera
 26 horas. Revisar los logs del cron, el estado de las suscripciones en Alegra
 y la cola antes de reintentar.
 
+## Pulso del negocio
+
+El lector también sirve **`/pulso`**. Usa el mismo usuario y contraseña que
+Reponer y lee un agregado en el mismo volumen. Abrirlo no consulta el API
+operativo ni PostgreSQL. La página de Reponer y su CSV siguen en **`/`**.
+
+1. Publica la versión nueva del lector `Reponer Diario` con su volumen actual.
+   No cambies su Start Command ni las suscripciones de Alegra.
+2. En ese servicio, configura opcionalmente `DASHBOARD_OPERATIONS_URL` con la
+   URL HTTPS raíz del API original. Habilita enlaces a ventas y al detalle de
+   los pendientes. Abrir esos enlaces puede despertar el API y la base.
+3. Publica la misma versión en `Reponer Nocturno` y en el API original, sin
+   modificar los horarios. Para que el API muestre los accesos a Reponer y al
+   Pulso ligero, configúrale `DAILY_REPORT_URL` con la URL HTTPS raíz del lector.
+4. Verifica al día siguiente que el cron registre `business-pulse published`.
+   Cuando Reponer ya tiene el corte del día y Pulso no, el reintento solo calcula
+   Pulso a partir del mart. Si falla, conserva el Pulso anterior y no modifica
+   el informe de Reponer.
+
+Las ventas de Pulso usan días cerrados, hasta ayer en Colombia. El primer día
+del mes muestra el último mes cerrado. El comparable termina el mismo día
+del mes anterior, o el último día de ese mes si es más corto. Si los cortes
+tienen distinta duración no se presenta una variación porcentual. Los importes
+se separan por moneda y la cobertura de margen se calcula por valor vendido.
+Después de las **06:30** se alerta si falta el corte nocturno del día.
+
+No se requiere una migración nueva en PostgreSQL ni otro servicio Railway.
+El lector crea de forma aditiva la tabla SQLite de Pulso en su volumen.
+
 ## Activación y reversión
 
 1. Desplegar el lector con volumen y verificar acceso privado, persistencia y

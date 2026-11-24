@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { money } from "../format";
+import { money, shortDate } from "../format";
 import {
   Input,
   Notice,
@@ -25,6 +25,13 @@ export default function Treasury({ currency = "COP" }: { currency?: string }) {
   const [entryId, setEntryId] = useState(() => crypto.randomUUID());
   const data = resource.data || {};
   const opening = row(data.opening);
+  const weeks = rows(data.weeks);
+  const due = weeks[0];
+  const dueAmount = due ? (num(due.payables) ?? 0) +
+    (num(due.estimated_po_commitments) ?? 0) + (num(due.planned_operating_out) ?? 0) : null;
+  const minimum = weeks.reduce<Row | undefined>((lowest, week) =>
+    week.conservative_balance != null && (!lowest ||
+      Number(week.conservative_balance) < Number(lowest.conservative_balance)) ? week : lowest, undefined);
   return (
     <>
       <h2>Caja: próximas 4 semanas · {currency}</h2>
@@ -42,25 +49,27 @@ export default function Treasury({ currency = "COP" }: { currency?: string }) {
         ))}
       <section className="cards">
         <article className="metric-card">
-          <p>Saldo reconstruido a hoy</p>
-          <strong>{money(num(data.reconstructed_balance), currency)}</strong>
-          <small>
-            Saldo certificado al {str(opening.as_of_date)} más flujos
-            registrados posteriores.
-          </small>
+          <p>Último saldo certificado</p>
+          <strong>{money(num(opening.amount), currency)}</strong>
+          <small>{opening.as_of_date ? `Al ${shortDate(opening.as_of_date)}` : "No has registrado un saldo certificado"}</small>
         </article>
         <article className="metric-card">
-          <p>Capacidad estimada al final de 4 semanas</p>
-          <strong>{money(num(data.available_for_purchases), currency)}</strong>
-          <small>
-            Escenario conservador. Verifica también los mínimos semanales antes
-            de comprometer compras.
-          </small>
+          <p>Salidas previstas · 7 días</p>
+          <strong>{money(dueAmount, currency)}</strong>
+          <small>Vencimientos, pedidos no facturados y gastos previstos.</small>
+        </article>
+        <article className="metric-card">
+          <p>Semana con menor saldo proyectado</p>
+          <strong>{money(num(minimum?.conservative_balance), currency)}</strong>
+          <small>{minimum ? `${shortDate(minimum.from_date)} al ${shortDate(minimum.to_date)} · escenario conservador` :
+            "Requiere un saldo inicial certificado"}</small>
         </article>
       </section>
+      <p className="muted">Saldo reconstruido a hoy: <strong>{money(num(data.reconstructed_balance), currency)}</strong>.
+        Incluye flujos registrados después del saldo certificado.</p>
       <Table
         title="Escenarios por semana"
-        items={rows(data.weeks)}
+        items={weeks}
         columns={[
           ["from_date", "Desde"],
           ["to_date", "Hasta"],

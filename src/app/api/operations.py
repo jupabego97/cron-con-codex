@@ -17,6 +17,7 @@ from app.db.session import get_db_session
 from app.integrations.alegra.client import AlegraClient, AlegraClientError
 from app.integrations.alegra.resources import RESOURCE_BY_KEY
 from app.services.analytics_queries import AnalyticsFilters
+from app.services.business_pulse import build_pulse
 from app.services.operations_health import OperationsHealthService
 from app.services.operations_repository import OperationsRepository
 from app.services.product_workspace import ProductWorkspaceService
@@ -154,6 +155,11 @@ def today(repo: Repo):
     return invoke(repo, OperationsHealthService, "today")
 
 
+@router.get("/pulse")
+def pulse(repo: Repo):
+    return build_pulse(session=repo.session, tenant_id=repo.tenant_id, as_of=business_today())
+
+
 @router.get("/status")
 def system_status(repo: Repo):
     return invoke(repo, OperationsHealthService, "status")
@@ -185,8 +191,13 @@ def product_profile(key: int, payload: ProductProfile, repo: Repo):
 
 
 @router.get("/orders")
-def orders(repo: Repo, q: Annotated[str, Query(max_length=200)] = "", offset: Offset = 0):
-    return invoke(repo, ReceivingService, "orders", query=q, offset=offset)
+def orders(
+    repo: Repo,
+    q: Annotated[str, Query(max_length=200)] = "",
+    offset: Offset = 0,
+    view: Literal["pending", "overdue", "all"] = "all",
+):
+    return invoke(repo, ReceivingService, "orders", query=q, offset=offset, view=view)
 
 
 @router.post("/orders/resolve/{intent_id}")
@@ -245,9 +256,13 @@ def post_cash_entry(entry_id: UUID, repo: Repo):
 
 @router.get("/repairs")
 def repairs(
-    repo: Repo, filters: Filters, q: Annotated[str, Query(max_length=200)] = "", offset: Offset = 0
+    repo: Repo,
+    filters: Filters,
+    q: Annotated[str, Query(max_length=200)] = "",
+    offset: Offset = 0,
+    view: Literal["open", "overdue", "approval", "ready", "history"] = "history",
 ):
-    return invoke(repo, RepairService, "list", filters, query=q, offset=offset)
+    return invoke(repo, RepairService, "list", filters, query=q, offset=offset, view=view)
 
 
 @router.post("/repairs", status_code=201)

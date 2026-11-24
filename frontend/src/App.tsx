@@ -9,27 +9,9 @@ import {
 } from "react";
 
 import { api, Filters, Option, query } from "./api";
-import { money, number } from "./format";
-
-type Tab =
-  | "today"
-  | "product-workspace"
-  | "receiving"
-  | "treasury"
-  | "repairs"
-  | "system"
-  | "overview"
-  | "sales"
-  | "purchases"
-  | "suppliers"
-  | "payments"
-  | "customers"
-  | "products"
-  | "kpis"
-  | "purchase-recommendations"
-  | "inventory"
-  | "alerts"
-  | "assistant";
+import { cutDateTime, money, number, shortDate } from "./format";
+import { filterFields, groups, isTab, labels, scopeFilters, type Navigate, type Tab } from "./dashboardNavigation";
+import { num, Table } from "./operations/Shared";
 const Workspace = lazy(() => import("./operations/Workspace"));
 const Chart = lazy(() => import("./Chart"));
 const operationTabs = new Set<Tab>([
@@ -88,30 +70,13 @@ type ReplenishmentParams = {
   limit?: number;
 };
 
-const tabs: Array<[Tab, string]> = [
-  ["purchase-recommendations", "Reponer"],
-  ["today", "Hoy"],
-  ["overview", "Resumen"],
-  ["sales", "Ventas"],
-  ["purchases", "Compras"],
-  ["suppliers", "Proveedores"],
-  ["payments", "Pagos"],
-  ["customers", "Clientes"],
-  ["product-workspace", "Productos"],
-  ["products", "Rotación"],
-  ["kpis", "Indicadores"],
-  ["inventory", "Inventario"],
-  ["alerts", "Alertas"],
-  ["assistant", "Asistente IA"],
-  ["receiving", "Pedidos"],
-  ["treasury", "Caja"],
-  ["repairs", "Servicio técnico"],
-  ["system", "Estado"],
-];
-
 function tabFromLocation(): Tab {
   const value = new URLSearchParams(location.search).get("tab");
-  return tabs.find(([key]) => key === value)?.[0] ?? "purchase-recommendations";
+  return isTab(value) ? value : "today";
+}
+
+function viewFromLocation(): string {
+  return new URLSearchParams(location.search).get("view") || "";
 }
 
 function todayIso(): string {
@@ -176,6 +141,8 @@ export default function App() {
   const [filters, setFilters] = useState<Filters>(initialFilters);
   const [filterData, setFilterData] = useState<FilterData | null>(null);
   const [tab, setTab] = useState<Tab>(tabFromLocation);
+  const [view, setView] = useState(viewFromLocation);
+  const [dailyUrl, setDailyUrl] = useState<string>();
   const [savedViews, setSavedViews] = useState<
     Array<{
       name: string;
@@ -194,7 +161,7 @@ export default function App() {
               (v) =>
                 v &&
                 typeof v.name === "string" &&
-                tabs.some(([key]) => key === v.tab) &&
+                isTab(v.tab) &&
                 v.filters &&
                 typeof v.filters.from_date === "string" &&
                 typeof v.filters.to_date === "string",
@@ -205,7 +172,7 @@ export default function App() {
       return [];
     }
   });
-  const [data, setData] = useState<Record<string, unknown> | null>(null);
+  const [result, setResult] = useState<{ path: string; data: Record<string, unknown> } | null>(null);
   const [status, setStatus] = useState<Row | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -215,44 +182,76 @@ export default function App() {
   useEffect(() => {
     const params = new URLSearchParams(query(filters).slice(1));
     params.set("tab", tab);
+    if (view) params.set("view", view);
     params.set("weekly_budget", String(replenishmentParams.weekly_budget));
     params.set(
       "review_cycle_days",
       String(replenishmentParams.review_cycle_days),
     );
     history.replaceState(null, "", `?${params}`);
-  }, [tab, filters, replenishmentParams]);
+  }, [tab, view, filters, replenishmentParams]);
   useEffect(() => {
     const change = () => {
       setFilters(initialFilters());
       setReplenishmentParams(initialReplenishmentParams());
       setTab(tabFromLocation());
+      setView(viewFromLocation());
     };
     window.addEventListener("popstate", change);
     return () => window.removeEventListener("popstate", change);
   }, []);
-  const navigate = (next: string, product?: string) => {
-    if (tabs.some(([key]) => key === next)) setTab(next as Tab);
-    if (product)
-      setFilters((current) => ({ ...current, product_key: product }));
+  const navigate: Navigate = (next, product, nextView = "", context) => {
+    if (!isTab(next)) return;
+    if (next !== tab || nextView !== view || product || context) {
+      const nextFilters = {
+        ...filters,
+        ...(tab === "today" ? {
+          product_key: undefined, family: undefined, warehouse_key: undefined,
+          currency: undefined, provider_key: undefined, seller_key: undefined,
+          document_status: undefined, metric_scope: "commercial" as const,
+        } : {}),
+        ...(product ? { product_key: product } : {}),
+        ...context,
+      };
+      const params = new URLSearchParams(query(nextFilters).slice(1));
+      params.set("tab", next);
+      if (nextView) params.set("view", nextView);
+      history.pushState(null, "", `?${params}`);
+      setFilters(nextFilters);
+      setTab(next);
+      setView(nextView);
+    }
   };
 
   useEffect(() => {
-    api<{ authenticated: boolean }>("/dashboard/session")
-      .then((response) => setAuthenticated(response.authenticated))
+    api<{ authenticated: boolean; daily_report_url?: string }>("/dashboard/session")
+      .then((response) => {
+        setAuthenticated(response.authenticated);
+        setDailyUrl(response.daily_report_url);
+      })
       .catch(() => setAuthenticated(false));
   }, []);
 
+  const showCutoff = tab !== "today" && tab !== "system";
   useEffect(() => {
-    if (!authenticated) return;
-    api<FilterData>("/analytics/filters")
-      .then(setFilterData)
-      .catch((requestError: Error) => setError(requestError.message));
+    if (!authenticated || !showCutoff || status) return;
     api<Row>("/analytics/refresh-status")
       .then(setStatus)
-      .catch((requestError: Error) => setError(requestError.message));
-  }, [authenticated]);
+      .catch(() => undefined);
+  }, [authenticated, showCutoff, status]);
 
+  const showsFilters = !["today", "receiving", "system", "alerts"].includes(tab);
+  useEffect(() => {
+    if (!authenticated || !showsFilters || filterData) return;
+    api<FilterData>("/analytics/filters")
+      .then(setFilterData)
+      .catch(() => undefined);
+  }, [authenticated, showsFilters, filterData]);
+
+  const effectiveFilters = scopeFilters(tab, filters);
+  const analyticsFilters = tab === "inventory" && view !== "movements"
+    ? { ...effectiveFilters, from_date: undefined, to_date: undefined } : effectiveFilters;
+  const endpoint = tab === "purchases" ? "suppliers" : tab;
   const dataPath =
     tab === "assistant" || operationTabs.has(tab)
       ? null
@@ -265,12 +264,12 @@ export default function App() {
             family: filters.family,
             provider_key: filters.provider_key,
           })}`
-        : `/analytics/${tab}${query(filters)}`;
+        : `/analytics/${endpoint}${tab === "alerts" ? "" : query(analyticsFilters)}`;
 
   useEffect(() => {
     if (!authenticated) return;
     if (dataPath === null) {
-      setData(null);
+      setResult(null);
       setLoading(false);
       setError(null);
       return;
@@ -280,7 +279,7 @@ export default function App() {
     const controller = new AbortController();
     api<Record<string, unknown>>(dataPath, { signal: controller.signal })
       .then((value) => {
-        if (!controller.signal.aborted) setData(value);
+        if (!controller.signal.aborted) setResult({ path: dataPath, data: value });
       })
       .catch((requestError: Error) => {
         if (!controller.signal.aborted) setError(requestError.message);
@@ -293,8 +292,14 @@ export default function App() {
 
   if (authenticated === null)
     return <main className="splash">Cargando Retail Intelligence…</main>;
-  if (!authenticated) return <Login onLogin={() => setAuthenticated(true)} />;
+  if (!authenticated) return <Login onLogin={() => {
+    setAuthenticated(true);
+    api<{ daily_report_url?: string }>("/dashboard/session")
+      .then((session) => setDailyUrl(session.daily_report_url))
+      .catch(() => undefined);
+  }} />;
 
+  const group = groups.find(({ tabs, hidden }) => tabs.includes(tab) || hidden?.includes(tab));
   return (
     <main className="app-shell">
       <header className="topbar">
@@ -313,15 +318,41 @@ export default function App() {
           Cerrar sesión
         </button>
       </header>
-      {!["today", "receiving", "system"].includes(tab) && (
+      <nav className="dashboard-nav" aria-label="Áreas del tablero">
+        {groups.map((area) => (
+          <button key={area.label} type="button"
+            aria-current={area === group ? "true" : undefined}
+            onClick={() => navigate(area.tabs[0])}>
+            {area.label}
+          </button>
+        ))}
+        {dailyUrl ? <a className="reponer-link" href={dailyUrl}>Reponer</a> :
+          <button className="reponer-link" aria-current={tab === "purchase-recommendations" ? "page" : undefined}
+            onClick={() => navigate("purchase-recommendations")}>Reponer</button>}
+      </nav>
+      {group && group.tabs.length > 1 && (
+        <nav className="dashboard-subnav" aria-label={`Vistas de ${group.label}`}>
+          {group.tabs.map((value) => (
+            <button type="button" key={value}
+              aria-current={tab === value || (tab === "purchases" && value === "suppliers") ? "page" : undefined}
+              onClick={() => navigate(value)}>
+              {labels[value]}
+            </button>
+          ))}
+        </nav>
+      )}
+      {showsFilters && (
         <FiltersBar
           filters={filters}
           setFilters={setFilters}
           options={filterData}
           tab={tab}
+          view={view}
         />
       )}
-      <div className="saved-views">
+      {tab !== "today" && <details className="saved-views-panel">
+        <summary>Vistas guardadas</summary>
+        <div className="saved-views">
         <button
           onClick={() => {
             const name = prompt("Nombre de la vista guardada:");
@@ -345,7 +376,7 @@ export default function App() {
           <span key={view.name}>
             <button
               onClick={() => {
-                setTab(view.tab);
+                navigate(view.tab);
                 setFilters(view.filters);
                 if (
                   view.replenishment &&
@@ -374,31 +405,23 @@ export default function App() {
             </button>
           </span>
         ))}
-      </div>
-      {status && <RefreshNotice status={status} />}
-      <nav className="tabs" aria-label="Áreas del tablero">
-        {tabs.map(([value, label]) => (
-          <button
-            aria-current={tab === value ? "page" : undefined}
-            className={tab === value ? "active" : ""}
-            key={value}
-            onClick={() => setTab(value)}
-          >
-            {label}
-          </button>
-        ))}
-      </nav>
-      {error && <div className="error">{error}</div>}
+        </div>
+      </details>}
+      {status && showCutoff && <RefreshNotice status={status} />}
+      {error && <div className="error" role="alert">{error}</div>}
       <Suspense fallback={<p>Cargando módulo…</p>}>
         {operationTabs.has(tab) ? (
-          <Workspace tab={tab} filters={filters} navigate={navigate} />
-        ) : loading ? (
-          <div className="loading">Actualizando indicadores…</div>
+          <Workspace tab={tab} view={view} filters={effectiveFilters}
+            selectedProduct={filters.product_key} navigate={navigate} dailyUrl={dailyUrl} />
+        ) : loading || (!error && dataPath !== null && dataPath !== result?.path) ? (
+          <div className="loading" role="status">Actualizando indicadores…</div>
         ) : (
           <DashboardTab
             tab={tab}
-            data={data}
-            filters={filters}
+            data={dataPath === result?.path ? result.data : null}
+            filters={effectiveFilters}
+            navigate={navigate}
+            view={view}
             replenishmentParams={replenishmentParams}
             setReplenishmentParams={setReplenishmentParams}
           />
@@ -466,14 +489,23 @@ function FiltersBar({
   setFilters,
   options,
   tab,
+  view,
 }: {
   filters: Filters;
   setFilters: (value: Filters) => void;
   options: FilterData | null;
   tab: Tab;
+  view: string;
 }) {
-  const update = (field: keyof Filters, value: string) =>
-    setFilters({ ...filters, [field]: value || undefined });
+  const update = (field: keyof Filters, value: string) => {
+    if ((field === "from_date" || field === "to_date") && !value) return;
+    const next = { ...filters, [field]: value || undefined };
+    if (next.from_date > next.to_date) {
+      if (field === "from_date") next.to_date = value;
+      if (field === "to_date") next.from_date = value;
+    }
+    setFilters(next);
+  };
   const quickRange = (days: number) => {
     const to = todayIso();
     setFilters({
@@ -489,6 +521,12 @@ function FiltersBar({
       setFilters({ ...filters, from_date: historyFrom, to_date: historyTo });
   };
   const isReplenishment = tab === "purchase-recommendations";
+  const fields = filterFields(tab);
+  const has = (field: keyof Filters) => fields.includes(field);
+  const showDates = tab !== "treasury" &&
+    (tab !== "inventory" || view === "movements") &&
+    (tab !== "repairs" || view === "history");
+  if (!showDates && !fields.length) return null;
   return (
     <section className="filters">
       {isReplenishment ? (
@@ -505,9 +543,13 @@ function FiltersBar({
           </label>
           <button onClick={() => update("to_date", todayIso())}>Usar hoy</button>
         </>
-      ) : tab !== "treasury" ? (
+      ) : showDates ? (
         <>
           <div className="quick-ranges" aria-label="Rangos rápidos">
+            <button onClick={() => {
+              const to = todayIso();
+              setFilters({ ...filters, from_date: to.slice(0, 7) + "-01", to_date: to });
+            }}>Mes actual</button>
             {[30, 90, 365].map((days) => (
               <button key={days} onClick={() => quickRange(days)}>
                 Últimos {days} días
@@ -524,8 +566,7 @@ function FiltersBar({
             Desde
             <input
               type="date"
-              min={historyFrom}
-              max={historyTo || todayIso()}
+              max={todayIso()}
               value={filters.from_date}
               onChange={(event) => update("from_date", event.target.value)}
             />
@@ -534,24 +575,26 @@ function FiltersBar({
             Hasta
             <input
               type="date"
-              min={historyFrom}
-              max={historyTo || todayIso()}
+              max={todayIso()}
               value={filters.to_date}
               onChange={(event) => update("to_date", event.target.value)}
             />
           </label>
         </>
       ) : null}
-      <Select
+      {has("currency") && <Select
         label="Moneda"
         value={filters.currency}
         options={options?.currencies}
         onChange={(value) => update("currency", value)}
-        emptyLabel={isReplenishment ? "COP (predeterminada)" : undefined}
-      />
-      {!["treasury", "repairs"].includes(tab) && (
-        <>
-          {!isReplenishment && (
+        emptyLabel={isReplenishment || tab === "treasury" ? "COP (predeterminada)" : undefined}
+      />}
+      {fields.some((field) => field !== "currency") && (
+        <details className="advanced-filters" open={isReplenishment || undefined}>
+          <summary>Filtros de esta vista{!isReplenishment && fields.some((field) =>
+            !["currency", "metric_scope"].includes(field) && filters[field]) ? " · activos" : ""}</summary>
+          <div className="filter-fields">
+          {has("metric_scope") && (
             <label>
               Modo de cifras
               <select
@@ -563,46 +606,46 @@ function FiltersBar({
                   })
                 }
               >
-                <option value="commercial">Comercial · open / closed</option>
+                <option value="commercial">Comercial · vigentes</option>
                 <option value="audit">Auditoría · todos los estados</option>
               </select>
             </label>
           )}
-          <Select
+          {has("product_key") && <Select
             label="Producto"
             value={filters.product_key}
             options={options?.products}
             onChange={(value) => update("product_key", value)}
-          />
-          {!isReplenishment && (
-            <>
+          />}
+          {has("seller_key") && (
               <Select
                 label="Vendedor"
                 value={filters.seller_key}
                 options={options?.sellers}
                 onChange={(value) => update("seller_key", value)}
               />
+          )}
+          {has("warehouse_key") && (
               <Select
                 label="Bodega"
                 value={filters.warehouse_key}
                 options={options?.warehouses}
                 onChange={(value) => update("warehouse_key", value)}
               />
-            </>
           )}
-          <Select
+          {has("family") && <Select
             label="Familia"
             value={filters.family}
             options={options?.families}
             onChange={(value) => update("family", value)}
-          />
-          <Select
+          />}
+          {has("provider_key") && <Select
             label="Proveedor"
             value={filters.provider_key}
             options={options?.suppliers}
             onChange={(value) => update("provider_key", value)}
-          />
-          {!isReplenishment && (
+          />}
+          {has("document_status") && (
             <Select
               label="Estado"
               value={filters.document_status}
@@ -610,14 +653,23 @@ function FiltersBar({
               onChange={(value) => update("document_status", value)}
             />
           )}
-        </>
+          {!isReplenishment && <button type="button" onClick={() => {
+            const next = { ...filters };
+            for (const field of fields)
+              if (field !== "from_date" && field !== "to_date") delete next[field];
+            next.metric_scope = "commercial";
+            setFilters(next);
+          }}>Limpiar filtros</button>}
+          </div>
+        </details>
       )}
       {tab === "inventory" && (
         <p className="muted filter-scope">
-          El rango filtra movimientos; existencias = última captura.
+          {view === "movements" ? "El rango solo filtra ajustes y transferencias." :
+            "Existencias de la última captura. La demanda se evalúa sobre 90 días cerrados."}
         </p>
       )}
-      {!isReplenishment && !["treasury", "repairs"].includes(tab) && (
+      {has("metric_scope") && (
         <details className="filter-scope">
           <summary>Cómo interpretar las cifras</summary>
           <p>
@@ -651,6 +703,7 @@ function Select({
     <label>
       {label}
       <select
+        aria-label={label}
         value={value || ""}
         onChange={(event) => onChange(event.target.value)}
       >
@@ -669,18 +722,13 @@ function Select({
 function RefreshNotice({ status }: { status: Row }) {
   if (status.status === "never_run")
     return (
-      <div className="warning">El mart aún no tiene ejecuciones exitosas.</div>
+      <div className="warning">Todavía no hay un corte de datos disponible.</div>
     );
-  const costStatus = status.cost_status
-    ? " · Costos: " + String(status.cost_status)
-    : "";
-  const className =
-    status.is_stale || status.cost_is_stale ? "warning" : "refresh-status";
+  const className = status.is_stale ? "warning dashboard-cut" : "dashboard-cut";
   return (
     <div className={className}>
-      Mart: {status.is_stale ? "actualización pendiente" : "actualizado"} ·{" "}
-      {String(status.finished_at || status.started_at || "")}
-      {costStatus}
+      Datos al {cutDateTime(status.finished_at)}
+      {status.is_stale && " · Falta el corte nocturno esperado"}
     </div>
   );
 }
@@ -689,12 +737,16 @@ function DashboardTab({
   tab,
   data,
   filters,
+  navigate,
+  view,
   replenishmentParams,
   setReplenishmentParams,
 }: {
   tab: Tab;
   data: Record<string, unknown> | null;
   filters: Filters;
+  navigate: Navigate;
+  view: string;
   replenishmentParams: ReplenishmentParams;
   setReplenishmentParams: (value: ReplenishmentParams) => void;
 }) {
@@ -711,18 +763,21 @@ function DashboardTab({
     );
   if (tab === "overview")
     return <Overview data={data as unknown as Overview} />;
-  if (tab === "sales") return <SalesReports data={data} />;
-  if (tab === "purchases")
-    return <DomainView title="Compras" data={data} amountKey="amount" />;
-  if (tab === "suppliers") return <SupplierReports data={data} />;
+  if (tab === "sales") return <SalesReports data={data} view={view} navigate={navigate} />;
+  if (tab === "suppliers" || tab === "purchases")
+    return <SupplierReports data={data} selected={filters.provider_key} navigate={navigate}
+      selectSupplier={(key) => navigate("suppliers", undefined, key ? "products" : "", {
+        provider_key: key || undefined,
+      })}
+      openOrders={() => navigate("receiving")} />;
   if (tab === "payments")
-    return <DomainView title="Pagos" data={data} amountKey="amount" />;
+    return <PaymentsReport data={data} />;
   if (tab === "customers")
-    return <DomainView title="Clientes" data={data} amountKey="amount" />;
+    return <CustomersReport data={data} />;
   if (tab === "products")
     return (
       <DomainView
-        title="Productos y rotaciÃ³n"
+        title="Productos y rotación"
         data={data}
         amountKey="amount"
       />
@@ -738,7 +793,7 @@ function DashboardTab({
       />
     );
   if (tab === "alerts") return <Alerts data={data} />;
-  return <Inventory data={data} />;
+  return <Inventory data={data} view={view} navigate={navigate} />;
 }
 
 function Overview({ data }: { data: Overview }) {
@@ -833,7 +888,7 @@ function CostMetrics({ rows }: { rows: Row[] }) {
       {rows.map((row) => {
         const currency = String(row.currency_code || "COP");
         return (
-          <article className="metric-card compact" key={currency + "-cost"}>
+          <article className="metric-card" key={currency + "-cost"}>
             <p>{currency} · Rentabilidad</p>
             <strong>{money(row.gross_margin, currency)}</strong>
             <small>
@@ -3455,7 +3510,29 @@ function ReplenishmentOpportunityTable({
   );
 }
 
-function SalesReports({ data }: { data: Record<string, unknown> }) {
+function ViewChooser({ options, value, onChange, label }: {
+  options: Array<[string, string]>;
+  value: string;
+  onChange: (value: string) => void;
+  label: string;
+}) {
+  return <nav aria-label={label} className="view-switch">
+    {options.map(([key, name]) => <button type="button" key={key}
+      aria-pressed={key === value} onClick={() => onChange(key)}>{name}</button>)}
+  </nav>;
+}
+
+function SalesReports({ data, view, navigate }: {
+  data: Record<string, unknown>;
+  view: string;
+  navigate: (tab: string, product?: string, view?: string) => void;
+}) {
+  const views: Array<[string, string]> = [
+    ["", "Panorama"], ["products", "Productos"], ["customers", "Clientes"],
+    ["hours", "Horarios"], ["supplier", "Proveedor"], ["audit", "Auditoría"],
+  ];
+  const section = view.startsWith("supplier-") ? "supplier"
+    : views.some(([key]) => key === view) ? view : "";
   const summary = (data.summary || []) as Row[];
   const timeCoverage = (data.time_coverage || []) as Row[];
   const weekdays = (data.by_weekday || []) as Row[];
@@ -3479,11 +3556,17 @@ function SalesReports({ data }: { data: Record<string, unknown> }) {
   }));
   return (
     <>
-      <h2>Ventas</h2>
+      <div className="section-heading">
+        <h2>Ventas</h2>
+        <button type="button" onClick={() => navigate("assistant")}>Preguntar a IA sobre este período</button>
+      </div>
       <p className="muted">
         La venta neta incluye las notas crédito como valores negativos. El
         margen usa únicamente líneas con costo histórico disponible.
       </p>
+      <ViewChooser options={views} value={section} label="Vistas de ventas"
+        onChange={(next) => navigate("sales", undefined, next)} />
+      {section === "" && <>
       <section className="cards">
         {summary.map((row) => {
           const currency = String(row.currency_code || "COP");
@@ -3517,8 +3600,8 @@ function SalesReports({ data }: { data: Record<string, unknown> }) {
                   <dd>{percent(row.gross_margin_pct)}</dd>
                 </div>
                 <div>
-                  <dt>Costo cubierto</dt>
-                  <dd>{percent(row.cost_coverage_pct)}</dd>
+                  <dt>Cobertura de costo por valor</dt>
+                  <dd>{percent(row.cost_coverage_value_pct)}</dd>
                 </div>
               </dl>
             </article>
@@ -3531,6 +3614,9 @@ function SalesReports({ data }: { data: Record<string, unknown> }) {
         dataKey="amount"
         moneyValue
       />
+      <Chart title="Ventas por familia" data={familyChart} dataKey="net_sales" moneyValue />
+      </>}
+      {section === "hours" && <>
       <Chart
         title="Ventas por hora comercial (10:00–20:00, America/Bogota)"
         data={(data.by_hour || []) as Row[]}
@@ -3596,12 +3682,8 @@ function SalesReports({ data }: { data: Record<string, unknown> }) {
           totales diarios.
         </p>
       ))}
-      <Chart
-        title="Ventas por familia"
-        data={familyChart}
-        dataKey="net_sales"
-        moneyValue
-      />
+      </>}
+      {section === "products" && <>
       <section className="table-card">
         <h3>Productos más vendidos</h3>
         {products.length ? (
@@ -3623,7 +3705,9 @@ function SalesReports({ data }: { data: Record<string, unknown> }) {
               {products.slice(0, 100).map((row, index) => (
                 <tr key={`${row.product}-${index}`}>
                   <td>
-                    {String(row.product)}
+                    {row.product_key ? <button type="button" className="text-button detail-link"
+                      onClick={() => navigate("product-workspace", String(row.product_key))}>
+                      {String(row.product)}</button> : String(row.product)}
                     {row.reference ? ` · ${String(row.reference)}` : ""}
                   </td>
                   <td>{String(row.family)}</td>
@@ -3684,6 +3768,12 @@ function SalesReports({ data }: { data: Record<string, unknown> }) {
           <p className="muted">Sin familias para estos filtros.</p>
         )}
       </section>
+      </>}
+      {section === "supplier" && <ViewChooser
+        label="Método de atribución de proveedor" value={view === "supplier-catalog" || view === "supplier-fifo" ? view : "supplier"}
+        options={[["supplier","Proveedor habitual de compra"],["supplier-catalog","Proveedor de catálogo"],["supplier-fifo","Margen FIFO"]]}
+        onChange={(next) => navigate("sales", undefined, next)} />}
+      {view === "supplier-catalog" && <>
       <Chart
         title="Ventas por proveedor asociado al producto"
         data={supplierChart}
@@ -3732,14 +3822,16 @@ function SalesReports({ data }: { data: Record<string, unknown> }) {
           <p className="muted">Sin proveedor asociado para estos filtros.</p>
         )}
       </section>
+      </>}
+      {section === "supplier" && view !== "supplier-catalog" && view !== "supplier-fifo" && <>
       <Chart
-        title="Ventas por proveedor modal histórico"
+        title="Ventas por proveedor habitual de compra"
         data={modalSupplierChart}
         dataKey="net_sales"
         moneyValue
       />
       <section className="table-card">
-        <h3>Ventas por proveedor modal histórico</h3>
+        <h3>Ventas por proveedor habitual de compra</h3>
         <p className="muted">
           Cada producto se asigna al proveedor que más aparece en sus compras
           históricas. La moda se calcula por frecuencia de líneas de compra; los
@@ -3784,8 +3876,9 @@ function SalesReports({ data }: { data: Record<string, unknown> }) {
           </p>
         )}
       </section>
-      <section className="table-card">
-        <h3>Margen por proveedor real (FIFO)</h3>
+      </>}
+      {view === "supplier-fifo" && <section className="table-card">
+        <h3>Margen atribuido por proveedor (FIFO)</h3>
         <p className="muted">
           Atribución FIFO: relaciona el costo de cada venta con las capas de
           compra reales. Las existencias de apertura, devoluciones sin compra
@@ -3836,8 +3929,8 @@ function SalesReports({ data }: { data: Record<string, unknown> }) {
             No hay asignaciones FIFO disponibles para estos filtros.
           </p>
         )}
-      </section>
-      <section className="table-card">
+      </section>}
+      {section === "audit" && <section className="table-card">
         <h3>Rendimiento por vendedor</h3>
         {sellers.length ? (
           <table>
@@ -3869,8 +3962,8 @@ function SalesReports({ data }: { data: Record<string, unknown> }) {
         ) : (
           <p className="muted">Sin vendedores para estos filtros.</p>
         )}
-      </section>
-      <section className="table-card">
+      </section>}
+      {section === "customers" && <section className="table-card">
         <h3>Clientes principales</h3>
         {customers.length ? (
           <table>
@@ -3902,8 +3995,8 @@ function SalesReports({ data }: { data: Record<string, unknown> }) {
         ) : (
           <p className="muted">Sin clientes para estos filtros.</p>
         )}
-      </section>
-      <section className="table-card">
+      </section>}
+      {section === "audit" && <section className="table-card">
         <h3>Desglose por estado del documento</h3>
         {statuses.length ? (
           <table>
@@ -3935,232 +4028,145 @@ function SalesReports({ data }: { data: Record<string, unknown> }) {
         ) : (
           <p className="muted">Sin estados para estos filtros.</p>
         )}
-      </section>
+      </section>}
     </>
   );
 }
 
-function SupplierReports({ data }: { data: Record<string, unknown> }) {
+function SupplierReports({ data, selected, navigate, selectSupplier, openOrders }: {
+  data: Record<string, unknown>;
+  selected?: string;
+  navigate: (tab: string, product?: string) => void;
+  selectSupplier: (key: string) => void;
+  openOrders: () => void;
+}) {
   const summary = (data.summary || []) as Row[];
   const suppliers = (data.by_supplier || []) as Row[];
   const families = (data.by_family || []) as Row[];
   const products = (data.by_product_supplier || []) as Row[];
-  const variations = (data.price_variations || []) as Row[];
-  const familyChart = families.map((row) => ({ ...row, label: row.family }));
-  return (
-    <>
-      <h2>Proveedores</h2>
-      <p className="muted">
-        El proveedor se toma de la factura de compra. La familia se toma del
-        campo FAMILIA del producto.
-      </p>
-      <section className="cards">
-        {summary.map((row) => {
-          const currency = String(row.currency_code || "COP");
-          return (
-            <article className="metric-card" key={currency}>
-              <p>{currency} · Compra acumulada</p>
-              <strong>{money(row.purchase_amount, currency)}</strong>
-              <small>
-                {number(row.suppliers)} proveedores · {number(row.documents)}{" "}
-                documentos
-              </small>
-              <dl>
-                <div>
-                  <dt>Unidades</dt>
-                  <dd>{number(row.units)}</dd>
-                </div>
-                <div>
-                  <dt>Ticket promedio</dt>
-                  <dd>{money(row.average_purchase_ticket, currency)}</dd>
-                </div>
-                <div>
-                  <dt>Costo unitario</dt>
-                  <dd>{money(row.average_unit_cost, currency)}</dd>
-                </div>
-              </dl>
-            </article>
-          );
-        })}
-      </section>
-      <Chart
-        title="Compras en el tiempo"
-        data={(data.series || []) as Row[]}
-        dataKey="amount"
-        moneyValue
-      />
-      <Chart
-        title="Compra por familia"
-        data={familyChart}
-        dataKey="purchase_amount"
-        moneyValue
-      />
-      <section className="table-card">
-        <h3>Ranking de proveedores</h3>
-        {suppliers.length ? (
-          <table>
-            <thead>
-              <tr>
-                <th>Proveedor</th>
-                <th>Compra</th>
-                <th>Participación</th>
-                <th>Unidades</th>
-                <th>Documentos</th>
-                <th>SKUs</th>
-                <th>Última compra</th>
-              </tr>
-            </thead>
-            <tbody>
-              {suppliers.map((row, index) => (
-                <tr key={`${row.supplier}-${index}`}>
-                  <td>{String(row.supplier)}</td>
-                  <td>
-                    {money(
-                      row.purchase_amount,
-                      String(row.currency_code || "COP"),
-                    )}
-                  </td>
-                  <td>{percent(row.share_pct)}</td>
-                  <td>{number(row.units)}</td>
-                  <td>{number(row.documents)}</td>
-                  <td>{number(row.skus)}</td>
-                  <td>{String(row.last_purchase_date || "")}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        ) : (
-          <p className="muted">Sin compras para estos filtros.</p>
-        )}
-      </section>
-      <section className="table-card">
-        <h3>Compras por familia</h3>
-        {families.length ? (
-          <table>
-            <thead>
-              <tr>
-                <th>Familia</th>
-                <th>Compra</th>
-                <th>Unidades</th>
-                <th>Proveedores</th>
-                <th>SKUs</th>
-              </tr>
-            </thead>
-            <tbody>
-              {families.map((row, index) => (
-                <tr key={`${row.family}-${index}`}>
-                  <td>{String(row.family)}</td>
-                  <td>
-                    {money(
-                      row.purchase_amount,
-                      String(row.currency_code || "COP"),
-                    )}
-                  </td>
-                  <td>{number(row.units)}</td>
-                  <td>{number(row.suppliers)}</td>
-                  <td>{number(row.skus)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        ) : (
-          <p className="muted">Sin familias para estos filtros.</p>
-        )}
-      </section>
-      <section className="table-card">
-        <h3>Matriz producto–proveedor</h3>
-        {products.length ? (
-          <table>
-            <thead>
-              <tr>
-                <th>Producto</th>
-                <th>Familia</th>
-                <th>Proveedor</th>
-                <th>Compra</th>
-                <th>Unidades</th>
-                <th>Costo promedio</th>
-                <th>Última compra</th>
-              </tr>
-            </thead>
-            <tbody>
-              {products.slice(0, 100).map((row, index) => (
-                <tr key={`${row.product}-${row.supplier}-${index}`}>
-                  <td>{String(row.product)}</td>
-                  <td>{String(row.family)}</td>
-                  <td>{String(row.supplier)}</td>
-                  <td>
-                    {money(
-                      row.purchase_amount,
-                      String(row.currency_code || "COP"),
-                    )}
-                  </td>
-                  <td>{number(row.units)}</td>
-                  <td>
-                    {money(
-                      row.average_unit_cost,
-                      String(row.currency_code || "COP"),
-                    )}
-                  </td>
-                  <td>{String(row.last_purchase_date || "")}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        ) : (
-          <p className="muted">Sin detalle producto–proveedor.</p>
-        )}
-      </section>
-      <section className="table-card">
-        <h3>Variación de costos</h3>
-        <p className="muted">
-          Productos con al menos dos compras y diferencia entre costo mínimo y
-          máximo.
-        </p>
-        {variations.length ? (
-          <table>
-            <thead>
-              <tr>
-                <th>Producto</th>
-                <th>Familia</th>
-                <th>Proveedor</th>
-                <th>Costo mínimo</th>
-                <th>Costo máximo</th>
-                <th>Variación</th>
-                <th>Compras</th>
-              </tr>
-            </thead>
-            <tbody>
-              {variations.map((row, index) => (
-                <tr key={`${row.product}-${row.supplier}-${index}`}>
-                  <td>{String(row.product)}</td>
-                  <td>{String(row.family)}</td>
-                  <td>{String(row.supplier)}</td>
-                  <td>
-                    {money(
-                      row.minimum_cost,
-                      String(row.currency_code || "COP"),
-                    )}
-                  </td>
-                  <td>
-                    {money(
-                      row.maximum_cost,
-                      String(row.currency_code || "COP"),
-                    )}
-                  </td>
-                  <td>{percent(row.cost_range_pct)}</td>
-                  <td>{number(row.purchase_lines)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        ) : (
-          <p className="muted">
-            No hay variaciones suficientes para estos filtros.
-          </p>
-        )}
-      </section>
-    </>
-  );
+  const costs = new Map(((data.supplier_last_costs || []) as Row[]).map((row) =>
+    [`${row.product_key}:${row.currency_code || "COP"}`, row]));
+  const amount = (row: Row) => money(row.purchase_amount, String(row.currency_code || "COP"));
+
+  return <>
+    <div className="section-heading">
+      <div>
+        <h2>Compras y proveedores</h2>
+        <p className="muted">Compras facturadas en Alegra, agrupadas por proveedor.</p>
+      </div>
+      <button onClick={openOrders}>Ir a pedidos por recibir</button>
+    </div>
+    {selected && <div className="operation-actions">
+      <strong>Proveedor: {suppliers[0]?.supplier || "seleccionado sin compras en el período"}</strong>
+      <button type="button" onClick={() => selectSupplier("")}>Ver todos</button>
+    </div>}
+    <section className="cards">
+      {summary.map((row) => <article className="metric-card" key={String(row.currency_code)}>
+        <p>{row.currency_code} · Compra facturada</p>
+        <strong>{amount(row)}</strong>
+        <small>{number(row.documents)} facturas · {number(row.units)} unidades · {number(row.suppliers)} proveedores</small>
+      </article>)}
+    </section>
+    {!selected && <>
+      <Table title="Ranking de proveedores" items={suppliers} columns={[
+        ["supplier", "Proveedor", (r) => r.supplier_key ?
+          <button className="detail-link" onClick={() => selectSupplier(String(r.supplier_key))}>{String(r.supplier)}</button> :
+          String(r.supplier)],
+        ["purchase_amount", "Compra", (r) => amount(r as Row)],
+        ["documents", "Facturas", (r) => number(num(r.documents))],
+        ["skus", "Referencias", (r) => number(num(r.skus))],
+        ["last_purchase_date", "Última compra", (r) => shortDate(r.last_purchase_date)],
+      ]} />
+      <Chart title="Compras en el tiempo" data={(data.series || []) as Row[]} dataKey="amount" moneyValue />
+    </>}
+    {selected && <>
+      <p className="muted">Importe y unidades del período. El costo compara las dos últimas facturas con costo disponible hasta la fecha final, en la misma moneda.</p>
+      <Table title="Referencias compradas a este proveedor" items={products} columns={[
+        ["product", "Referencia", (r) => <>
+          {r.product_key ? <button className="detail-link" onClick={() => navigate("product-workspace", String(r.product_key))}>{String(r.product)}</button> :
+            String(r.product)}
+          {r.reference != null && <small className="table-subtitle">{String(r.reference)}</small>}
+        </>],
+        ["purchase_amount", "Compra", (r) => amount(r as Row)],
+        ["units", "Unidades", (r) => number(num(r.units))],
+        ["last_purchase_date", "Última compra", (r) => shortDate(r.last_purchase_date)],
+        ["last_unit_cost", "Último costo", (r) => {
+          const cost = costs.get(`${r.product_key}:${r.currency_code || "COP"}`);
+          return <>{money(cost?.last_unit_cost, String(r.currency_code || "COP"))}
+            <small className="table-subtitle">{shortDate(cost?.last_cost_date)}</small></>;
+        }],
+        ["previous_unit_cost", "Costo anterior", (r) => {
+          const cost = costs.get(`${r.product_key}:${r.currency_code || "COP"}`);
+          return <>{money(cost?.previous_unit_cost, String(r.currency_code || "COP"))}
+            <small className="table-subtitle">{shortDate(cost?.previous_cost_date)}</small></>;
+        }],
+        ["change", "Variación", (r) => {
+          const cost = costs.get(`${r.product_key}:${r.currency_code || "COP"}`);
+          const before = Number(cost?.previous_unit_cost);
+          const change = before > 0 && cost?.last_unit_cost != null ?
+            (Number(cost.last_unit_cost) / before - 1) * 100 : null;
+          return change == null ? "—" : `${change > 0 ? "+" : ""}${percent(change)}`;
+        }],
+      ]} />
+    </>}
+    <details className="advanced-settings"><summary>Distribución por familia</summary>
+      <Chart title="Compras por familia" data={families.map((row) => ({ ...row, label: row.family }))}
+        dataKey="purchase_amount" moneyValue />
+    </details>
+  </>;
+}
+
+function PaymentsReport({ data }: { data: Record<string, unknown> }) {
+  const summary = (data.summary || []) as Row[];
+  const trend = (data.series || []) as Row[];
+  const type = (label: string) => ["in", "income"].includes(label.toLowerCase()) ? "Cobro" :
+    ["out", "expense", "outcome"].includes(label.toLowerCase()) ? "Salida" : "Sin clasificar · " + label;
+  return <>
+    <h2>Pagos registrados</h2>
+    <p className="muted">Movimientos registrados en Alegra para el período. El saldo y la proyección están en Caja.</p>
+    {!summary.length && <p className="empty">No hay pagos registrados para estas fechas y moneda.</p>}
+    <section className="cards">{summary.map((r) => {
+      const currency = String(r.currency_code || "COP");
+      return <article className="metric-card" key={currency}>
+        <p>{currency} · Cobros registrados</p><strong>{money(r.receipts, currency)}</strong>
+        <p>Salidas registradas: <b>{money(r.outflows, currency)}</b></p>
+        <small>{number(r.payments)} movimientos · {number(r.unclassified)} sin dirección clasificada</small>
+      </article>;
+    })}</section>
+    <Chart title="Cobros por mes" data={trend} dataKey="receipts" moneyValue />
+    <Chart title="Salidas por mes" data={trend} dataKey="outflows" moneyValue />
+    <Table title="Detalle por tipo registrado" items={(data.by_type || []) as Row[]} columns={[
+      ["label", "Tipo", (r) => type(String(r.label))],
+      ["currency_code", "Moneda"],
+      ["amount", "Importe", (r) => money(num(r.amount), String(r.currency_code || "COP"))],
+    ]} />
+  </>;
+}
+
+function CustomersReport({ data }: { data: Record<string, unknown> }) {
+  const summary = (data.summary || []) as Row[];
+  return <>
+    <h2>Clientes</h2>
+    <p className="muted">Actividad del período. Las notas crédito reducen la venta neta.</p>
+    <section className="cards">{summary.map((r) => {
+      const currency = String(r.currency_code || "COP");
+      return <article className="metric-card" key={currency}>
+        <p>{currency} · Clientes identificados con actividad</p>
+        <strong>{number(r.customers)}</strong>
+        <small>{money(r.amount, currency)} en venta neta · {number(r.invoice_documents)} facturas</small>
+      </article>;
+    })}</section>
+    <Table title="Clientes por venta neta" items={(data.by_customer || []) as Row[]} columns={[
+      ["label", "Cliente"], ["currency_code", "Moneda"],
+      ["amount", "Venta neta", (r) => money(num(r.amount), String(r.currency_code || "COP"))],
+    ]} />
+    <details className="advanced-settings"><summary>Últimas compras de clientes</summary>
+      <Table title="Clientes con facturas recientes" items={(data.recent_customers || []) as Row[]} columns={[
+        ["label", "Cliente"], ["last_purchase", "Última factura", (r) => shortDate(r.last_purchase)],
+        ["amount", "Total facturado", (r) => money(num(r.amount), String(r.currency_code || "COP"))],
+      ]} />
+    </details>
+  </>;
 }
 
 function DomainView({
@@ -4195,17 +4201,17 @@ function DomainView({
               )}
             </strong>
             <small>
-              {number(row.documents ?? row.payments ?? row.quantity)} registros
+              {number(row.products)} referencias vendidas · {number(row.units)} unidades netas
             </small>
           </article>
         ))}
       </section>
-      <Chart
+      {series.length > 0 && <Chart
         title={`${title} en el tiempo`}
         data={series}
         dataKey={amountKey}
         moneyValue
-      />
+      />}
       {sections.map(([key, value]) =>
         Array.isArray(value) ? (
           <Chart
@@ -4221,125 +4227,79 @@ function DomainView({
   );
 }
 
-function Inventory({ data }: { data: Record<string, unknown> }) {
+function Inventory({ data, view, navigate }: {
+  data: Record<string, unknown>;
+  view: string;
+  navigate: (tab: string, product?: string, view?: string) => void;
+}) {
   const snapshot = (data.snapshot || {}) as Record<string, unknown>;
-  const stockSummary = (snapshot.summary || []) as Row[];
-  const stockItems = (snapshot.items || []) as Row[];
-  const summary = (data.summary || []) as Row[];
+  const stock = (snapshot.summary || []) as Row[];
+  const attention = (data.attention || []) as Row[];
+  const views: Array<[string, string]> = [
+    ["", "Stock actual"], ["stockout", "Agotados con demanda"],
+    ["negative", "Stock negativo"], ["idle", "Sin venta reciente"], ["movements", "Movimientos"],
+  ];
+  const active = views.some(([value]) => value === view) ? view : "";
+  const flagged = attention.filter((row) => row.kind === active);
   const recent = (data.recent || []) as Row[];
-  return (
-    <>
-      <h2>Inventario</h2>
-      <p className="muted">
-        Existencias actuales por producto y bodega. Última captura:{" "}
-        {String(snapshot.captured_at || "pendiente")}
-      </p>
-      {stockSummary.length ? (
-        <>
-          <section className="cards">
-            {stockSummary.map((row) => (
-              <article className="metric-card" key="stock">
-                <p>Existencias actuales</p>
-                <strong>{number(row.units)} unidades</strong>
-                <small>
-                  {number(row.products)} referencias · valor a costo:{" "}
-                  {money(row.inventory_value)}
-                </small>
-              </article>
-            ))}
-          </section>
-          <Chart
-            title="Existencias por producto"
-            data={(snapshot.by_product || []) as Row[]}
-            dataKey="quantity"
-          />
-          <Chart
-            title="Existencias por bodega"
-            data={(snapshot.by_warehouse || []) as Row[]}
-            dataKey="quantity"
-          />
-          <section className="table-card">
-            <h3>Stock actual</h3>
-            <table>
-              <thead>
-                <tr>
-                  <th>Producto</th>
-                  <th>Bodega</th>
-                  <th>Unidades</th>
-                  <th>Costo unitario</th>
-                  <th>Valor</th>
-                </tr>
-              </thead>
-              <tbody>
-                {stockItems.map((row, index) => (
-                  <tr key={`${row.product}-${row.warehouse}-${index}`}>
-                    <td>{String(row.product)}</td>
-                    <td>{String(row.warehouse)}</td>
-                    <td>{number(row.quantity_on_hand)}</td>
-                    <td>{money(row.unit_cost)}</td>
-                    <td>{money(row.inventory_value)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </section>
-        </>
-      ) : (
-        <div className="warning">
-          Aún no existe un snapshot de inventario. Ejecuta la captura de
-          inventario y luego refresca el mart.
-        </div>
-      )}
-      <h3 className="section-title">Movimientos de inventario</h3>
-      <p className="muted">
-        Ajustes manuales y transferencias; no equivalen al stock disponible.
-      </p>
-      <section className="cards">
-        {summary.map((row) => (
-          <article className="metric-card compact" key={String(row.label)}>
-            <p>{labelFor(String(row.label))}</p>
-            <strong>{number(row.quantity)}</strong>
-            <small>unidades netas</small>
-          </article>
-        ))}
-      </section>
-      <Chart
-        title="Movimientos por producto"
-        data={(data.by_product || []) as Row[]}
-        dataKey="quantity"
-      />
-      <Chart
-        title="Movimientos por bodega"
-        data={(data.by_warehouse || []) as Row[]}
-        dataKey="quantity"
-      />
-      <section className="table-card">
-        <h3>Últimos movimientos</h3>
-        <table>
-          <thead>
-            <tr>
-              <th>Fecha</th>
-              <th>Producto</th>
-              <th>Bodega</th>
-              <th>Tipo</th>
-              <th>Cantidad</th>
-            </tr>
-          </thead>
-          <tbody>
-            {recent.map((row, index) => (
-              <tr key={`${row.document_number}-${index}`}>
-                <td>{String(row.date || "")}</td>
-                <td>{String(row.product)}</td>
-                <td>{String(row.warehouse)}</td>
-                <td>{labelFor(String(row.movement_direction))}</td>
-                <td>{number(row.quantity_delta)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </section>
-    </>
-  );
+  const product = (r: Record<string, unknown>) => <>
+    {r.product_key ? <button className="detail-link" onClick={() => navigate("product-workspace", String(r.product_key))}>
+      {String(r.product || r.name || "Sin producto")}
+    </button> : String(r.product || r.name || "Sin producto")}
+    {r.reference != null && <small className="table-subtitle">{String(r.reference)}</small>}
+  </>;
+  return <>
+    <div className="section-heading">
+      <div>
+        <h2>Inventario</h2>
+        <p className="muted">Última captura de existencias: {cutDateTime(snapshot.captured_at)}.</p>
+      </div>
+      <button onClick={() => navigate("product-workspace")}>Buscar producto</button>
+    </div>
+    <ViewChooser label="Vistas de inventario" options={views.map(([key, label]) => {
+      const count = attention.find((row) => row.kind === key)?.total_rows;
+      return [key, count ? `${label} (${number(count)})` : label];
+    })} value={active} onChange={(next) => navigate("inventory", undefined, next)} />
+    {active === "" && <>
+      {stock.map((row) => <article className="metric-card" key="stock">
+        <p>Existencias actuales</p><strong>{number(row.units)} unidades</strong>
+        <small>{number(row.products)} referencias · {money(row.inventory_value)} a costo reportado
+          {Number(row.observations_without_cost) > 0 &&
+            ` · ${number(row.observations_without_cost)} registros sin costo`}
+        </small>
+      </article>)}
+      {!snapshot.captured_at && <p className="warning">Todavía no hay una captura de existencias disponible.</p>}
+      <Table title="Stock actual · hasta 100 resultados" items={(snapshot.items || []) as Row[]} columns={[
+        ["product", "Producto", product], ["warehouse", "Bodega"],
+        ["quantity_on_hand", "Unidades", (r) => number(num(r.quantity_on_hand))],
+        ["unit_cost", "Costo reportado", (r) => money(num(r.unit_cost))],
+        ["inventory_value", "Valor a costo", (r) => money(num(r.inventory_value))],
+      ]} />
+    </>}
+    {["stockout", "negative", "idle"].includes(active) && <>
+      {!snapshot.captured_at && <p className="warning">No hay existencias capturadas para evaluar estas señales.</p>}
+      <p className="muted">{active === "idle" ?
+        "Con stock y sin facturas positivas en 90 días. Verifica desde cuándo ha estado disponible antes de tomar una decisión." :
+        "Señales de la última captura. La demanda usa ventas comerciales netas de 90 días cerrados."}</p>
+      {active === "idle" && flagged.length > 0 &&
+        <p className="muted">Valor total a costo reportado: <strong>{money(flagged[0].total_value)}</strong>.</p>}
+      <Table title={`${views.find(([key]) => key === active)?.[1]} · hasta 15 prioritarios`} items={flagged} columns={[
+        ["name", "Producto", product],
+        ["quantity", "Stock", (r) => number(num(r.quantity))],
+        ["units_90d", "Unidades netas · 90 días", (r) => number(num(r.units_90d))],
+        ["inventory_value", "Valor a costo", (r) => money(num(r.inventory_value))],
+      ]} />
+    </>}
+    {active === "movements" && <>
+      <p className="muted">Ajustes y transferencias del período. No representan las existencias actuales.</p>
+      <Table title="Últimos movimientos" items={recent} columns={[
+        ["date", "Fecha", (r) => shortDate(r.date)],
+        ["document_number", "Documento"], ["product", "Producto"], ["warehouse", "Bodega"],
+        ["movement_direction", "Dirección", (r) => labelFor(String(r.movement_direction))],
+        ["quantity_delta", "Unidades", (r) => number(num(r.quantity_delta))],
+      ]} />
+    </>}
+  </>;
 }
 
 function Alerts({ data }: { data: Record<string, unknown> }) {
@@ -4348,15 +4308,14 @@ function Alerts({ data }: { data: Record<string, unknown> }) {
     <>
       <h2>Alertas operativas</h2>
       <p className="muted">
-        PriorizaciÃ³n basada en el Ãºltimo snapshot y ventas de los Ãºltimos 90
-        dÃ­as.
+        Priorización basada en la última captura y ventas de los últimos 90 días.
       </p>
       <section className="cards">
         {summary.map((row) => (
           <article className="metric-card" key={String(row.label)}>
             <p>{String(row.label)}</p>
             <strong>{number(row.count)}</strong>
-            <small>productos que requieren revisiÃ³n</small>
+            <small>productos que requieren revisión</small>
           </article>
         ))}
       </section>
@@ -4371,7 +4330,7 @@ function Alerts({ data }: { data: Record<string, unknown> }) {
         dataKey="quantity"
       />
       <Chart
-        title="Stock sin ventas en 90 dÃ­as"
+        title="Stock sin ventas en 90 días"
         data={(data.slow_stock || []) as Row[]}
         dataKey="quantity"
       />
@@ -4383,7 +4342,7 @@ function labelFor(value: string): string {
   return (
     {
       by_product: "Por producto",
-      best_sellers: "MÃ¡s vendidos",
+      best_sellers: "Más vendidos",
       stock_coverage: "Cobertura de stock",
       recent_customers: "Clientes recientes",
       by_supplier: "Por proveedor",

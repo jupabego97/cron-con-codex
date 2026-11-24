@@ -16,13 +16,14 @@ from app.api import dashboard
 from app.backups import manifest
 from app.core.business_time import business_today
 from app.core.config import Settings, normalize_database_url
-from app.db.models import InboundEvent
+from app.db.models import InboundEvent, InventorySnapshot, InventorySnapshotRun
 from app.db.session import get_db_session
 from app.domain.batch_repository import persist_resource_batch
 from app.main import create_app
 from app.services.ai_agent import RetailAIAgent
 from app.services.analytics_mart import AnalyticsMartService
 from app.services.analytics_queries import AnalyticsFilters, AnalyticsQueryService
+from app.services.business_pulse import build_pulse
 from app.services.event_queue import claim_next_event, owns_event
 from app.services.operations_health import OperationsHealthService
 from app.services.procurement_planning import ProcurementPlanningService
@@ -186,6 +187,79 @@ def test_metrics_credit_notes_ticket_and_unknown_cost(populated):
     )[0]
     assert only_credit["average_ticket"] is None
     assert only_credit["invoice_documents"] == 0
+
+
+def test_pulse_matches_inventory_and_pending_order_views(populated):
+    session, tenant, product = populated
+    today = business_today()
+    session.execute(
+        text("UPDATE sales_invoice_lines SET quantity=2 WHERE invoice_id IN "
+             "(SELECT id FROM sales_invoices WHERE tenant_id=:tenant AND alegra_id='S')"),
+        {"tenant": tenant},
+    )
+    session.execute(
+        text("UPDATE purchase_orders SET delivery_date=:day WHERE tenant_id=:tenant"),
+        {"tenant": tenant, "day": today - timedelta(days=1)},
+    )
+    run = InventorySnapshotRun(
+        tenant_id=tenant, status="succeeded", records_written=1, finished_at=datetime.now(UTC)
+    )
+    persist_resource_batch(
+        session, tenant_id=tenant, resource="warehouse", payloads=[{"id": "W", "name": "W"}]
+    )
+    session.add(run)
+    session.flush()
+    session.add(InventorySnapshot(
+        tenant_id=tenant, snapshot_run_id=run.id, captured_at=datetime.now(UTC),
+        warehouse_alegra_id="W", item_alegra_id="PC", item_name="PC",
+        quantity_on_hand=Decimal(0), unit_cost=Decimal(600), payload={"id": "PC"},
+    ))
+    session.commit()
+    AnalyticsMartService(session=session).refresh(tenant_id=tenant)
+    as_of = today + timedelta(days=1)
+    pulse = build_pulse(session=session, tenant_id=tenant, as_of=as_of)
+    assert pulse.attention.overdue_orders == 1
+    assert pulse.attention.stockouts == 1
+    assert pulse.sales[0].net_sales == 800
+    assert pulse.sales[0].invoices == 1
+    service = ReceivingService(session=session, tenant_id=tenant)
+    assert [order["alegra_id"] for order in service.orders(view="overdue")["items"]] == ["PO"]
+    analytics = AnalyticsQueryService(session=session, tenant_id=tenant)
+    alerts = analytics.inventory_attention(AnalyticsFilters(today, today), as_of=as_of)
+    assert alerts[0]["product_key"] == product
+    other_family = AnalyticsFilters(today, today, family="OTRA")
+    assert analytics.inventory_attention(other_family, as_of=as_of) == []
+
+
+def test_supplier_latest_cost_includes_the_prior_document_before_the_date_filter(populated):
+    session, tenant, product = populated
+    today = business_today()
+    prior = today - timedelta(days=5)
+    persist_resource_batch(session, tenant_id=tenant, resource="bill", payloads=[{
+        "id": "B-OLD", "date": prior.isoformat(), "status": "open",
+        "provider": {"id": "SUP", "name": "Proveedor"},
+        "currency": {"code": "COP"},
+        "purchases": {"items": [
+            {"item": {"id": "PC", "name": "Computador"}, "quantity": 2, "price": 500},
+            {"item": {"id": "PC", "name": "Computador"}, "quantity": 2, "price": 300},
+        ]},
+    }])
+    session.commit()
+    AnalyticsMartService(session=session).refresh(tenant_id=tenant)
+    supplier = session.execute(
+        text("SELECT key FROM dim_contact WHERE tenant_id=:tenant AND alegra_id='SUP'"),
+        {"tenant": tenant},
+    ).scalar_one()
+    report = AnalyticsQueryService(session=session, tenant_id=tenant).suppliers(
+        AnalyticsFilters(
+            today, today, currency="COP", provider_key=supplier, metric_scope="commercial"
+        )
+    )
+    assert [row["product_key"] for row in report["by_product_supplier"]] == [product]
+    cost = report["supplier_last_costs"][0]
+    assert cost["last_unit_cost"] == 600
+    assert cost["previous_unit_cost"] == 400
+    assert cost["previous_cost_date"] == prior
 
 
 @pytest.mark.parametrize(
