@@ -128,6 +128,20 @@ def get_inventory(
     return service.inventory(filters)
 
 
+@router.get("/inventory/attention")
+def get_inventory_attention(
+    filters: Annotated[AnalyticsFilters, Depends(build_filters)],
+    service: Annotated[AnalyticsQueryService, Depends(query_service)],
+    kind: Annotated[Literal["stockout", "negative", "idle"], Query()],
+    search: Annotated[str, Query(max_length=160)] = "",
+    offset: Annotated[int, Query(ge=0, le=100_000)] = 0,
+    limit: Annotated[int, Query(ge=1, le=100)] = 30,
+) -> dict:
+    return service.inventory_attention_page(
+        filters, kind=kind, search=search, offset=offset, limit=limit,
+    )
+
+
 @router.get("/customers")
 def get_customers(
     filters: Annotated[AnalyticsFilters, Depends(build_filters)],
