@@ -2,6 +2,8 @@ import uuid
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
+import pytest
+
 from app.services.procurement_planning import (
     SERVICE_LEVELS,
     ForecastResult,
@@ -349,6 +351,44 @@ def test_current_quality_accepts_a_fresh_previous_day_capture(monkeypatch) -> No
     assert quality["ready"] is True and quality["warnings"] == []
     assert captured_params["is_current"] is True
     assert captured_params["checked_at"] == now
+
+
+@pytest.mark.parametrize(
+    ("hour", "minute", "ready"), [(5, 17, True), (11, 29, True), (11, 30, False)],
+)
+def test_supplier_workspace_observes_nightly_cut_without_relaxing_order_checks(
+    monkeypatch, hour, minute, ready,
+):
+    now = datetime(2026, 12, 5, hour, minute, tzinfo=UTC)
+    capture = datetime(2026, 12, 4, 7, 23, tzinfo=UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr("app.services.procurement_planning.datetime", Clock)
+    monkeypatch.setattr("app.services.procurement_planning.business_today", lambda: now.date())
+    service = ProcurementPlanningService(session=None, tenant_id=uuid.uuid4())
+    snapshot_run = uuid.uuid4()
+    monkeypatch.setattr(service, "_one", lambda *args: {
+        "snapshot_run_id": snapshot_run, "snapshot_at": capture,
+        "invoice_sync_at": capture, "bill_sync_at": capture, "po_sync_at": capture,
+        "item_sync_at": capture, "contact_sync_at": capture,
+        "mart_at": capture + timedelta(minutes=1),
+    })
+    monkeypatch.setattr(service, "_supplier_directory", lambda key: [])
+    monkeypatch.setattr(service, "_product_inputs", lambda **kwargs: {})
+    monkeypatch.setattr(service, "_cached_forecast_products", lambda *args, **kwargs: {})
+    monkeypatch.setattr(service, "_supplier_options", lambda **kwargs: {})
+
+    result = service.supplier_workspace(
+        as_of=now.date(), currency_code="COP", weekly_budget=Decimal(0), review_cycle_days=7,
+    )
+    assert result is not None
+    assert result["data_quality"]["ready"] is ready
+    assert len(result["data_quality"]["warnings"]) == (0 if ready else 4)
+    assert any("6 horas" in warning for warning in service.data_quality()["warnings"])
 
 
 def test_ambiguous_purchase_order_response_is_never_resent() -> None:

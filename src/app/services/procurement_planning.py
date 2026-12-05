@@ -17,7 +17,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.core.business_time import business_today
+from app.core.business_time import business_today, nightly_data_is_stale
 from app.integrations.alegra.client import AlegraAuthenticationError, AlegraClient
 from app.services.forecast_memo import forecast_memo
 
@@ -140,7 +140,7 @@ class ProcurementPlanningService:
         if supplier_key is not None and not suppliers:
             return None
 
-        quality, products, forecasts = self._planning_inputs(as_of, currency_code)
+        quality, products, forecasts = self._planning_inputs(as_of, currency_code, nightly_cut=True)
         options = self._supplier_options(
             as_of=as_of, currency_code=currency_code, include_configured=True,
         )
@@ -243,9 +243,9 @@ class ProcurementPlanningService:
         )
 
     def _planning_inputs(
-        self, as_of: date, currency_code: str,
+        self, as_of: date, currency_code: str, *, nightly_cut: bool = False,
     ) -> tuple[dict[str, Any], dict[int, dict[str, Any]], dict[int, ForecastResult]]:
-        quality = self.data_quality(as_of=as_of)
+        quality = self.data_quality(as_of=as_of, nightly_cut=nightly_cut)
         products = self._product_inputs(
             as_of=as_of, currency_code=currency_code, snapshot_run_id=quality.get("snapshot_run_id"),
         )
@@ -334,7 +334,10 @@ class ProcurementPlanningService:
             result["plan_id"] = self._persist_plan(result, forecasts, all_lines)
         return result
 
-    def data_quality(self, *, as_of: date | None = None) -> dict[str, Any]:
+    def data_quality(
+        self, *, as_of: date | None = None, nightly_cut: bool = False,
+    ) -> dict[str, Any]:
+        """Use the scheduled cut only for read-only supplier recommendations."""
         today = business_today()
         as_of = as_of or today
         now = datetime.now(UTC)
@@ -402,8 +405,12 @@ class ProcurementPlanningService:
                 if is_current
                 else f"No hay captura de inventario para {as_of.isoformat()}"
             )
-        elif is_current and now - snapshot_at > timedelta(hours=6):
-            warnings.append("Inventario sin una captura materializada en las ultimas 6 horas")
+        elif is_current:
+            if nightly_cut:
+                if nightly_data_is_stale(snapshot_at, now=now):
+                    warnings.append("Inventario sin la captura materializada del corte nocturno esperado")
+            elif now - snapshot_at > timedelta(hours=6):
+                warnings.append("Inventario sin una captura materializada en las ultimas 6 horas")
         sync_times = [
             row.get("invoice_sync_at"),
             bill_sync_at,
@@ -419,7 +426,10 @@ class ProcurementPlanningService:
                 ("po_sync_at", "Ordenes de compra"),
             ):
                 stamp = row.get(field)
-                if stamp is None or now - stamp > timedelta(hours=24):
+                if nightly_cut:
+                    if nightly_data_is_stale(stamp, now=now):
+                        warnings.append(f"{label} sin sincronización exitosa para el corte nocturno esperado")
+                elif stamp is None or now - stamp > timedelta(hours=24):
                     warnings.append(f"{label} sin sincronizacion exitosa en las ultimas 24 horas")
         for stamp, label in (
             (item_sync_at, "Catalogo de productos"),
