@@ -130,6 +130,130 @@ class ProcurementPlanningService:
             persist=True,
         )
 
+    def supplier_workspace(
+        self, *, as_of: date, currency_code: str, weekly_budget: Decimal,
+        review_cycle_days: int, supplier_key: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Show each supplier's opportunities without creating or reserving an order."""
+        currency_code = currency_code.strip().upper() or "COP"
+        suppliers = self._supplier_directory(supplier_key)
+        if supplier_key is not None and not suppliers:
+            return None
+
+        quality, products, forecasts = self._planning_inputs(as_of, currency_code)
+        options = self._supplier_options(
+            as_of=as_of, currency_code=currency_code, include_configured=True,
+        )
+        budget_args = {
+            "weekly_budget": weekly_budget,
+            "review_cycle_days": review_cycle_days,
+            "blocked": not quality["ready"],
+        }
+        purchase_decisions = {"buy_now", "buy_weekly", "deferred_budget"}
+        rank = {
+            "buy_now": 0, "buy_weekly": 1, "deferred_budget": 2,
+            "alternative": 3, "alternative_over_budget": 4,
+        }
+        primary = {
+            line["product_key"]: line
+            for line in self._recommend(
+                products=products, forecasts=forecasts, supplier_options=options,
+                supplier_workspace=True, **budget_args,
+            )
+        }
+        visible_keys = {supplier["supplier_key"] for supplier in suppliers}
+        by_supplier: dict[int, dict[int, list[dict[str, Any]]]] = defaultdict(dict)
+        for product_key, choices in options.items():
+            if product_key in products:
+                for choice in choices:
+                    if choice["supplier_key"] in visible_keys:
+                        by_supplier[choice["supplier_key"]][product_key] = [choice]
+
+        detail: list[dict[str, Any]] = []
+        for supplier in suppliers:
+            supplier_options = by_supplier[supplier["supplier_key"]]
+            lines = self._recommend(
+                products={key: products[key] for key in supplier_options},
+                forecasts=forecasts, supplier_options=supplier_options,
+                supplier_workspace=True, **budget_args,
+            )
+            relevant = []
+            for line in lines:
+                if line["decision"] in {"no_reorder", "covered"}:
+                    continue
+                preferred = primary[line["product_key"]]
+                if line["decision"] in purchase_decisions:
+                    if preferred["supplier_key"] == supplier["supplier_key"]:
+                        line["decision"] = preferred["decision"]
+                    else:
+                        value = line["estimated_value"]
+                        line["decision"] = (
+                            "alternative_over_budget"
+                            if value + _freight(value, line) > weekly_budget else "alternative"
+                        )
+                        line["preferred_supplier"] = preferred["supplier"]
+                relevant.append(line)
+            relevant.sort(key=lambda line: (
+                rank.get(line["decision"], len(rank)), -line["priority_score"], line["product_key"],
+            ))
+            supplier["linked_products"] = len(supplier_options)
+            supplier["opportunity_count"] = sum(line["decision"] in rank for line in relevant)
+            supplier["review_count"] = len(relevant) - supplier["opportunity_count"]
+            if supplier_key is not None:
+                detail = relevant
+        return {
+            "as_of_date": as_of,
+            "currency_code": currency_code,
+            "weekly_budget": weekly_budget,
+            "data_quality": quality,
+            "suppliers": suppliers,
+            "lines": detail,
+        }
+
+    def _supplier_directory(self, supplier_key: int | None) -> list[dict[str, Any]]:
+        return self._rows(
+            """
+            WITH known AS (
+                SELECT key supplier_key FROM dim_contact
+                WHERE tenant_id=:tenant_id AND lower(contact_type) IN ('provider','supplier')
+                UNION
+                SELECT c.key FROM contacts source JOIN dim_contact c
+                  ON c.tenant_id=source.tenant_id AND c.alegra_id=source.alegra_id
+                WHERE source.tenant_id=:tenant_id AND NOT source.is_deleted
+                  AND jsonb_typeof(source.payload->'type')='array'
+                  AND (source.payload->'type') ?| ARRAY['provider','supplier']
+                UNION
+                SELECT provider_key FROM fact_purchase_line
+                WHERE tenant_id=:tenant_id AND NOT is_deleted AND document_status IN ('open','closed')
+                UNION
+                SELECT c.key FROM purchase_orders po JOIN dim_contact c
+                  ON c.tenant_id=po.tenant_id AND c.alegra_id=po.provider_alegra_id
+                WHERE po.tenant_id=:tenant_id AND NOT po.is_deleted AND po.status<>'void'
+                UNION
+                SELECT supplier_key FROM supplier_product_policies WHERE tenant_id=:tenant_id AND active
+                UNION
+                SELECT supplier_key FROM supplier_replenishment_policies WHERE tenant_id=:tenant_id AND active
+            )
+            SELECT c.key supplier_key,c.name supplier FROM known
+            JOIN dim_contact c ON c.key=known.supplier_key AND c.tenant_id=:tenant_id
+            WHERE NOT c.is_deleted AND (CAST(:supplier_key AS bigint) IS NULL OR c.key=:supplier_key)
+            ORDER BY lower(c.name),c.key
+            """,
+            {"supplier_key": supplier_key},
+        )
+
+    def _planning_inputs(
+        self, as_of: date, currency_code: str,
+    ) -> tuple[dict[str, Any], dict[int, dict[str, Any]], dict[int, ForecastResult]]:
+        quality = self.data_quality(as_of=as_of)
+        products = self._product_inputs(
+            as_of=as_of, currency_code=currency_code, snapshot_run_id=quality.get("snapshot_run_id"),
+        )
+        forecasts = self._cached_forecast_products(
+            products, as_of=as_of, currency_code=currency_code,
+        )
+        return quality, products, forecasts
+
     def _build(
         self,
         *,
@@ -150,15 +274,7 @@ class ProcurementPlanningService:
         if not 1 <= review_cycle_days <= 31:
             raise ValueError("review_cycle_days must be between 1 and 31")
         currency_code = currency_code.strip().upper() or "COP"
-        quality = self.data_quality(as_of=as_of)
-        products = self._product_inputs(
-            as_of=as_of,
-            currency_code=currency_code,
-            snapshot_run_id=quality.get("snapshot_run_id"),
-        )
-        forecasts = self._cached_forecast_products(
-            products, as_of=as_of, currency_code=currency_code
-        )
+        quality, products, forecasts = self._planning_inputs(as_of, currency_code)
         supplier_options = self._supplier_options(as_of=as_of, currency_code=currency_code)
         all_lines = self._recommend(
             products=products,
@@ -437,6 +553,7 @@ class ProcurementPlanningService:
                    COALESCE(profile.lifecycle,'active') lifecycle,profile.introduced_on,
                    profile.replacement_product_key,
                    COALESCE(stock.quantity_on_hand,0) quantity_on_hand,
+                   stock.product_key IS NOT NULL has_snapshot_stock,
                    COALESCE(transit.in_transit,0) quantity_in_transit,
                    COALESCE(sales_totals.gross_units,0) gross_units,
                    COALESCE(sales_totals.revenue,0) revenue,
@@ -678,7 +795,7 @@ class ProcurementPlanningService:
         raise ValueError(f"Unknown forecast model {name}")
 
     def _supplier_options(
-        self, *, as_of: date, currency_code: str
+        self, *, as_of: date, currency_code: str, include_configured: bool = False,
     ) -> dict[int, list[dict[str, Any]]]:
         rows = self._rows(
             """
@@ -691,9 +808,11 @@ class ProcurementPlanningService:
                      (array_agg(f.unit_cost ORDER BY d.calendar_date DESC,
                                 f.document_alegra_id DESC,f.line_number DESC)
                        FILTER (WHERE f.unit_cost>0))[1] last_unit_cost,
-                     max(d.calendar_date) last_purchase_date
+                     max(d.calendar_date) last_purchase_date,
+                     max(d.calendar_date) FILTER (WHERE f.unit_cost>0) last_cost_date
               FROM fact_purchase_line f JOIN dim_date d ON d.date_key=f.date_key
               WHERE f.tenant_id=:tenant_id AND f.is_deleted=false
+                AND f.document_status IN ('open','closed')
                 AND f.product_key IS NOT NULL AND f.provider_key IS NOT NULL
                 AND COALESCE(f.quantity,0)>0
                 AND d.calendar_date BETWEEN DATE '2025-01-01' AND :as_of
@@ -715,6 +834,12 @@ class ProcurementPlanningService:
                        ORDER BY s.purchase_line_count DESC,s.purchased_units DESC,
                                 s.last_purchase_date DESC,s.supplier_key)::integer frequency_rank
               FROM supplier_stats_as_of s
+            ), supplier_catalog AS (
+              SELECT tenant_id,product_key,supplier_key,currency_code FROM supplier_stats_as_of
+              UNION
+              SELECT tenant_id,product_key,supplier_key,currency_code FROM supplier_product_policies
+              WHERE :include_configured AND tenant_id=:tenant_id AND currency_code=:currency_code
+                AND active
             ), receipt_lines AS (
               SELECT tenant_id,order_alegra_id,line_number,item_alegra_id,sum(accepted_quantity) accepted,
                 max(received_on) received_on FROM purchase_receipts
@@ -753,9 +878,10 @@ class ProcurementPlanningService:
                 AND pb.issue_date<=:as_of
               GROUP BY dc.key
             )
-            SELECT s.product_key,s.supplier_key,c.name supplier,s.average_unit_cost,
-                   s.last_unit_cost,s.last_purchase_date,s.purchase_line_count,
-                   s.line_share_pct,s.frequency_rank,
+            SELECT s.product_key,s.supplier_key,c.name supplier,h.average_unit_cost,
+                   h.last_unit_cost,h.last_purchase_date,h.last_cost_date,
+                   COALESCE(h.purchase_line_count,0) purchase_line_count,
+                   h.line_share_pct,h.frequency_rank,
                    COALESCE(perf.completed_orders,0) completed_orders,
                    perf.on_time_rate,perf.fill_rate,perf.observed_lead_days,
                    terms.payment_days,
@@ -763,8 +889,11 @@ class ProcurementPlanningService:
                    COALESCE(spp.is_preferred,false) is_preferred,
                    srp.minimum_order_amount,srp.shipping_cost,srp.free_shipping_threshold,
                    srp.default_lead_time_days,srp.max_wait_days
-            FROM ranked_supplier_stats s JOIN dim_contact c
+            FROM supplier_catalog s JOIN dim_contact c
               ON c.tenant_id=s.tenant_id AND c.key=s.supplier_key
+            LEFT JOIN ranked_supplier_stats h ON h.tenant_id=s.tenant_id
+              AND h.product_key=s.product_key AND h.supplier_key=s.supplier_key
+              AND h.currency_code=s.currency_code
             LEFT JOIN po_performance perf ON perf.product_key=s.product_key
               AND perf.supplier_key=s.supplier_key
             LEFT JOIN terms ON terms.supplier_key=s.supplier_key
@@ -774,9 +903,9 @@ class ProcurementPlanningService:
             LEFT JOIN supplier_replenishment_policies srp ON srp.tenant_id=s.tenant_id
               AND srp.supplier_key=s.supplier_key AND srp.currency_code=s.currency_code
               AND srp.active=true
-            WHERE s.tenant_id=:tenant_id AND s.currency_code=:currency_code
+            WHERE s.tenant_id=:tenant_id AND s.currency_code=:currency_code AND NOT c.is_deleted
             """,
-            {"currency_code": currency_code, "as_of": as_of},
+            {"currency_code": currency_code, "as_of": as_of, "include_configured": include_configured},
         )
         grouped: dict[int, list[dict[str, Any]]] = defaultdict(list)
         for row in rows:
@@ -824,6 +953,7 @@ class ProcurementPlanningService:
                 )
             options.sort(
                 key=lambda row: (
+                    not bool((row["last_unit_cost"] or row["average_unit_cost"] or 0) > 0),
                     not row["is_preferred"],
                     -row["supplier_score"],
                     -row["purchase_line_count"],
@@ -840,6 +970,7 @@ class ProcurementPlanningService:
         weekly_budget: Decimal,
         review_cycle_days: int,
         blocked: bool,
+        supplier_workspace: bool = False,
     ) -> list[dict[str, Any]]:
         candidates = []
         opportunities = []
@@ -863,9 +994,8 @@ class ProcurementPlanningService:
             quantity = max(base, minimum) if base > 0 else Decimal(0)
             if quantity > 0:
                 quantity = (quantity / pack).to_integral_value(rounding=ROUND_CEILING) * pack
-            unit_cost = Decimal(
-                str(supplier.get("last_unit_cost") or product.get("unit_cost") or 0)
-            )
+            cost = supplier.get("last_unit_cost") or supplier.get("average_unit_cost")
+            unit_cost = Decimal(str(cost or (0 if supplier_workspace else product.get("unit_cost") or 0)))
             value = quantity * unit_cost
             coverage = stock / forecast.daily_forecast if forecast.daily_forecast > 0 else None
             unit_margin = Decimal(str(product.get("margin") or 0)) / max(
@@ -891,6 +1021,8 @@ class ProcurementPlanningService:
                 value = Decimal(0)
             elif stock < 0:
                 decision = "reconcile"
+            elif supplier_workspace and quantity > 0 and product.get("has_snapshot_stock") is False:
+                decision = "review_stock"
             elif forecast.gross_units <= 0 and stock > 0:
                 decision = "no_reorder"
             elif quantity <= 0:
@@ -930,6 +1062,12 @@ class ProcurementPlanningService:
                 "base_quantity": base,
                 "recommended_quantity": quantity,
                 "unit_cost": unit_cost,
+                "supplier_cost_date": supplier.get("last_cost_date"),
+                "supplier_cost_source": (
+                    "last_purchase" if supplier.get("last_unit_cost")
+                    else "purchase_average" if supplier.get("average_unit_cost")
+                    else None
+                ),
                 "estimated_value": value,
                 "supplier_key": supplier.get("supplier_key"),
                 "supplier": supplier.get("supplier"),

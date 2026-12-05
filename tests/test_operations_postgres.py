@@ -262,6 +262,100 @@ def test_supplier_latest_cost_includes_the_prior_document_before_the_date_filter
     assert cost["previous_cost_date"] == prior
 
 
+def test_supplier_workspace_keeps_alternatives_and_budget_exclusions(populated, monkeypatch):
+    session, tenant, product = populated
+    today = business_today()
+    prior_purchase = today - timedelta(days=120)
+    persist_resource_batch(session, tenant_id=tenant, resource="contact", payloads=[
+        {"id": "ALT", "name": "Proveedor alternativo", "type": "provider"},
+        {"id": "NEW", "name": "Proveedor sin compras", "type": "provider"},
+        {"id": "EMPTY", "name": "Proveedor sin referencias", "type": ["client", "provider"]},
+        {"id": "BUYER", "name": "Solo cliente", "type": "client"},
+    ])
+    persist_resource_batch(session, tenant_id=tenant, resource="bill", payloads=[
+        {
+            "id": document, "date": day.isoformat(), "status": status,
+            "provider": {"id": provider}, "currency": {"code": "COP"},
+            "purchases": {"items": [{"item": {"id": "PC"}, "quantity": 4, "price": price}]},
+        }
+        for document, day, status, provider, price in [
+            ("B-ALT", prior_purchase, "open", "ALT", 450),
+            ("B-VOID-ALT", today, "void", "ALT", 1),
+            ("B-VOID-CLIENT", today, "void", "BUYER", 1),
+        ]
+    ])
+    persist_resource_batch(
+        session, tenant_id=tenant, resource="warehouse", payloads=[{"id": "W", "name": "W"}],
+    )
+    run = InventorySnapshotRun(
+        tenant_id=tenant, status="succeeded", records_written=1, finished_at=datetime.now(UTC),
+    )
+    session.add(run)
+    session.flush()
+    session.add(InventorySnapshot(
+        tenant_id=tenant, snapshot_run_id=run.id, captured_at=datetime.now(UTC),
+        warehouse_alegra_id="W", item_alegra_id="PC", item_name="PC",
+        quantity_on_hand=Decimal(0), unit_cost=Decimal(600), payload={"id": "PC"},
+    ))
+    session.execute(
+        text("UPDATE purchase_orders SET status='closed' WHERE tenant_id=:tenant"),
+        {"tenant": tenant},
+    )
+    session.commit()
+    AnalyticsMartService(session=session).refresh(tenant_id=tenant)
+    keys = dict(session.execute(text(
+        "SELECT alegra_id,key FROM dim_contact WHERE tenant_id=:tenant"
+    ), {"tenant": tenant}).all())
+    session.execute(text("""
+        INSERT INTO supplier_product_policies
+            (tenant_id,supplier_key,product_key,lead_time_days,pack_size,is_preferred)
+        VALUES (:tenant,:primary,:product,0,1,true),
+               (:tenant,:alternative,:product,20,6,false),(:tenant,:new,:product,7,1,false)
+    """), {
+        "tenant": tenant, "product": product, "primary": keys["SUP"],
+        "alternative": keys["ALT"], "new": keys["NEW"],
+    })
+    service = ProcurementPlanningService(session=session, tenant_id=tenant)
+    monkeypatch.setattr(service, "data_quality", lambda **_: {
+        "ready": True, "snapshot_run_id": run.id, "snapshot_at": run.finished_at, "warnings": [],
+    })
+    args = {"as_of": today, "currency_code": "COP", "review_cycle_days": 7}
+    directory = service.supplier_workspace(**args, weekly_budget=Decimal(0))
+    directory_rows = {row["supplier_key"]: row for row in directory["suppliers"]}
+    assert set(directory_rows) == {keys["SUP"], keys["ALT"], keys["NEW"], keys["EMPTY"]}
+    assert directory_rows[keys["SUP"]]["opportunity_count"] == 1
+    assert directory_rows[keys["ALT"]]["opportunity_count"] == 1
+    assert directory_rows[keys["NEW"]]["review_count"] == 1
+    assert directory_rows[keys["EMPTY"]]["linked_products"] == 0
+    assert directory["lines"] == []
+    assert service.supplier_workspace(
+        **args, weekly_budget=Decimal(0), supplier_key=keys["BUYER"],
+    ) is None
+    deferred, = service.supplier_workspace(
+        **args, weekly_budget=Decimal(0), supplier_key=keys["SUP"],
+    )["lines"]
+    assert deferred["decision"] == "deferred_budget"
+    assert deferred["recommended_quantity"] > 0
+    alternative, = service.supplier_workspace(
+        **args, weekly_budget=Decimal(100_000), supplier_key=keys["ALT"],
+    )["lines"]
+    assert alternative["decision"] == "alternative"
+    assert alternative["preferred_supplier"] == "Proveedor"
+    assert alternative["forecast_horizon_days"] == 27
+    assert alternative["recommended_quantity"] > deferred["recommended_quantity"]
+    assert alternative["recommended_quantity"] % 6 == 0
+    assert alternative["unit_cost"] == 450
+    assert alternative["supplier_cost_date"] == prior_purchase
+    unknown_cost, = service.supplier_workspace(
+        **args, weekly_budget=Decimal(100_000), supplier_key=keys["NEW"],
+    )["lines"]
+    assert unknown_cost["decision"] == "review_cost"
+    assert unknown_cost["unit_cost"] == 0
+    assert session.execute(text(
+        "SELECT count(*) FROM purchase_plan_runs WHERE tenant_id=:tenant"
+    ), {"tenant": tenant}).scalar_one() == 0
+
+
 @pytest.mark.parametrize(
     "method",
     [

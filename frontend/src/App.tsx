@@ -12,6 +12,7 @@ import { api, Filters, Option, query } from "./api";
 import { cutDateTime, money, number, shortDate } from "./format";
 import { filterFields, groups, isTab, labels, scopeFilters, type Navigate, type Tab } from "./dashboardNavigation";
 import { num, Table } from "./operations/Shared";
+import SupplierWorkspace, { type SupplierWorkspaceData } from "./operations/Suppliers";
 const Workspace = lazy(() => import("./operations/Workspace"));
 const Chart = lazy(() => import("./Chart"));
 const operationTabs = new Set<Tab>([
@@ -240,6 +241,7 @@ export default function App() {
       .catch(() => undefined);
   }, [authenticated, showCutoff, status]);
 
+  const supplierWorkspace = tab === "suppliers" && view !== "history";
   const showsFilters = !["today", "receiving", "system", "alerts"].includes(tab);
   useEffect(() => {
     if (!authenticated || !showsFilters || filterData) return;
@@ -264,7 +266,14 @@ export default function App() {
             family: filters.family,
             provider_key: filters.provider_key,
           })}`
-        : `/analytics/${endpoint}${tab === "alerts" ? "" : query(analyticsFilters)}`;
+        : supplierWorkspace
+          ? `/procurement/suppliers${query({}, {
+              weekly_budget: replenishmentParams.weekly_budget,
+              review_cycle_days: replenishmentParams.review_cycle_days,
+              currency_code: filters.currency,
+              provider_key: filters.provider_key,
+            })}`
+          : `/analytics/${endpoint}${tab === "alerts" ? "" : query(analyticsFilters)}`;
 
   useEffect(() => {
     if (!authenticated) return;
@@ -341,7 +350,13 @@ export default function App() {
           ))}
         </nav>
       )}
-      {showsFilters && (
+      {supplierWorkspace ? (
+        <section className="filters">
+          <Select label="Moneda" value={filters.currency} options={filterData?.currencies}
+            onChange={(currency) => setFilters({ ...filters, currency: currency || undefined })}
+            emptyLabel="Predeterminada" />
+        </section>
+      ) : showsFilters && (
         <FiltersBar
           filters={filters}
           setFilters={setFilters}
@@ -764,11 +779,18 @@ function DashboardTab({
   if (tab === "overview")
     return <Overview data={data as unknown as Overview} />;
   if (tab === "sales") return <SalesReports data={data} view={view} navigate={navigate} />;
+  if (tab === "suppliers" && view !== "history")
+    return <SupplierWorkspace key={filters.provider_key || "directory"}
+      data={data as unknown as SupplierWorkspaceData}
+      selected={Boolean(filters.provider_key)}
+      selectSupplier={(key) => navigate("suppliers", undefined, "", { provider_key: key })}
+      openHistory={() => navigate("suppliers", undefined, "history")} />;
   if (tab === "suppliers" || tab === "purchases")
     return <SupplierReports data={data} selected={filters.provider_key} navigate={navigate}
-      selectSupplier={(key) => navigate("suppliers", undefined, key ? "products" : "", {
+      selectSupplier={(key) => navigate("suppliers", undefined, "history", {
         provider_key: key || undefined,
       })}
+      openSuppliers={() => navigate("suppliers", undefined, "")}
       openOrders={() => navigate("receiving")} />;
   if (tab === "payments")
     return <PaymentsReport data={data} />;
@@ -4033,11 +4055,12 @@ function SalesReports({ data, view, navigate }: {
   );
 }
 
-function SupplierReports({ data, selected, navigate, selectSupplier, openOrders }: {
+function SupplierReports({ data, selected, navigate, selectSupplier, openSuppliers, openOrders }: {
   data: Record<string, unknown>;
   selected?: string;
   navigate: (tab: string, product?: string) => void;
   selectSupplier: (key: string) => void;
+  openSuppliers: () => void;
   openOrders: () => void;
 }) {
   const summary = (data.summary || []) as Row[];
@@ -4051,10 +4074,13 @@ function SupplierReports({ data, selected, navigate, selectSupplier, openOrders 
   return <>
     <div className="section-heading">
       <div>
-        <h2>Compras y proveedores</h2>
+        <h2>Historial de compras</h2>
         <p className="muted">Compras facturadas en Alegra, agrupadas por proveedor.</p>
       </div>
-      <button onClick={openOrders}>Ir a pedidos por recibir</button>
+      <div className="operation-actions">
+        <button onClick={openSuppliers}>{selected ? "Qué comprar" : "Ver proveedores"}</button>
+        <button onClick={openOrders}>Ir a pedidos por recibir</button>
+      </div>
     </div>
     {selected && <div className="operation-actions">
       <strong>Proveedor: {suppliers[0]?.supplier || "seleccionado sin compras en el período"}</strong>

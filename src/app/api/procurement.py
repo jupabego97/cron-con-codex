@@ -55,6 +55,26 @@ def get_data_quality(
     return service.data_quality()
 
 
+@router.get("/suppliers")
+def supplier_workspace(
+    service: Annotated[ProcurementPlanningService, Depends(planning_service)],
+    provider_key: Annotated[int | None, Query(gt=0)] = None,
+    weekly_budget: Annotated[Decimal, Query(ge=0)] = Decimal("15000000"),
+    currency_code: Annotated[str | None, Query(min_length=3, max_length=10)] = None,
+    review_cycle_days: Annotated[int, Query(ge=1, le=31)] = 7,
+) -> dict:
+    result = service.supplier_workspace(
+        as_of=business_today(),
+        currency_code=currency_code or get_settings().analytics_default_currency_code,
+        weekly_budget=weekly_budget,
+        review_cycle_days=review_cycle_days,
+        supplier_key=provider_key,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="Proveedor no encontrado")
+    return result
+
+
 @router.get("/preview")
 def preview_plan(
     service: Annotated[ProcurementPlanningService, Depends(planning_service)],
