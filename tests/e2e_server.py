@@ -46,7 +46,10 @@ def main():
         )
         today = business_today().isoformat()
         data = {
-            "contact": [{"id": "SUP", "name": "Proveedor de prueba", "type": "provider"}],
+            "contact": [
+                {"id": "SUP", "name": "Proveedor de prueba", "type": "provider"},
+                {"id": "NO-BILLS", "name": "Proveedor sin compras", "type": "provider"},
+            ],
             "item": [{"id": "PC", "name": "Computador de prueba", "inventariable": True}],
             "invoice": [
                 {

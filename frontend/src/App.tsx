@@ -6,12 +6,14 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 
 import { api, Filters, Option, query } from "./api";
 import { cutDateTime, money, number, shortDate } from "./format";
 import { filterFields, groups, isTab, labels, scopeFilters, type Navigate, type Tab } from "./dashboardNavigation";
-import { num, Table } from "./operations/Shared";
+import { num, State, Table, useResource } from "./operations/Shared";
+import SupplierWorkspace, { type SupplierWorkspaceData } from "./operations/Suppliers";
 const Workspace = lazy(() => import("./operations/Workspace"));
 const Chart = lazy(() => import("./Chart"));
 const operationTabs = new Set<Tab>([
@@ -240,6 +242,7 @@ export default function App() {
       .catch(() => undefined);
   }, [authenticated, showCutoff, status]);
 
+  const supplierWorkspace = tab === "suppliers" && view !== "history";
   const showsFilters = !["today", "receiving", "system", "alerts"].includes(tab);
   useEffect(() => {
     if (!authenticated || !showsFilters || filterData) return;
@@ -264,7 +267,14 @@ export default function App() {
             family: filters.family,
             provider_key: filters.provider_key,
           })}`
-        : `/analytics/${endpoint}${tab === "alerts" ? "" : query(analyticsFilters)}`;
+        : supplierWorkspace
+          ? `/procurement/suppliers${query({}, {
+              weekly_budget: replenishmentParams.weekly_budget,
+              review_cycle_days: replenishmentParams.review_cycle_days,
+              currency_code: filters.currency,
+              provider_key: filters.provider_key,
+            })}`
+          : `/analytics/${endpoint}${tab === "alerts" ? "" : query(analyticsFilters)}`;
 
   useEffect(() => {
     if (!authenticated) return;
@@ -341,7 +351,13 @@ export default function App() {
           ))}
         </nav>
       )}
-      {showsFilters && (
+      {supplierWorkspace ? (
+        <section className="filters">
+          <Select label="Moneda" value={filters.currency} options={filterData?.currencies}
+            onChange={(currency) => setFilters({ ...filters, currency: currency || undefined })}
+            emptyLabel="Predeterminada" />
+        </section>
+      ) : showsFilters && (
         <FiltersBar
           filters={filters}
           setFilters={setFilters}
@@ -764,11 +780,18 @@ function DashboardTab({
   if (tab === "overview")
     return <Overview data={data as unknown as Overview} />;
   if (tab === "sales") return <SalesReports data={data} view={view} navigate={navigate} />;
+  if (tab === "suppliers" && view !== "history")
+    return <SupplierWorkspace key={filters.provider_key || "directory"}
+      data={data as unknown as SupplierWorkspaceData}
+      selected={Boolean(filters.provider_key)}
+      selectSupplier={(key) => navigate("suppliers", undefined, "", { provider_key: key })}
+      openHistory={() => navigate("suppliers", undefined, "history")} />;
   if (tab === "suppliers" || tab === "purchases")
     return <SupplierReports data={data} selected={filters.provider_key} navigate={navigate}
-      selectSupplier={(key) => navigate("suppliers", undefined, key ? "products" : "", {
+      selectSupplier={(key) => navigate("suppliers", undefined, "history", {
         provider_key: key || undefined,
       })}
+      openSuppliers={() => navigate("suppliers", undefined, "")}
       openOrders={() => navigate("receiving")} />;
   if (tab === "payments")
     return <PaymentsReport data={data} />;
@@ -793,7 +816,7 @@ function DashboardTab({
       />
     );
   if (tab === "alerts") return <Alerts data={data} />;
-  return <Inventory data={data} view={view} navigate={navigate} />;
+  return <Inventory data={data} filters={filters} view={view} navigate={navigate} />;
 }
 
 function Overview({ data }: { data: Overview }) {
@@ -4033,11 +4056,12 @@ function SalesReports({ data, view, navigate }: {
   );
 }
 
-function SupplierReports({ data, selected, navigate, selectSupplier, openOrders }: {
+function SupplierReports({ data, selected, navigate, selectSupplier, openSuppliers, openOrders }: {
   data: Record<string, unknown>;
   selected?: string;
   navigate: (tab: string, product?: string) => void;
   selectSupplier: (key: string) => void;
+  openSuppliers: () => void;
   openOrders: () => void;
 }) {
   const summary = (data.summary || []) as Row[];
@@ -4051,10 +4075,13 @@ function SupplierReports({ data, selected, navigate, selectSupplier, openOrders 
   return <>
     <div className="section-heading">
       <div>
-        <h2>Compras y proveedores</h2>
+        <h2>Historial de compras</h2>
         <p className="muted">Compras facturadas en Alegra, agrupadas por proveedor.</p>
       </div>
-      <button onClick={openOrders}>Ir a pedidos por recibir</button>
+      <div className="operation-actions">
+        <button onClick={openSuppliers}>{selected ? "Qué comprar" : "Ver proveedores"}</button>
+        <button onClick={openOrders}>Ir a pedidos por recibir</button>
+      </div>
     </div>
     {selected && <div className="operation-actions">
       <strong>Proveedor: {suppliers[0]?.supplier || "seleccionado sin compras en el período"}</strong>
@@ -4227,8 +4254,9 @@ function DomainView({
   );
 }
 
-function Inventory({ data, view, navigate }: {
+function Inventory({ data, filters, view, navigate }: {
   data: Record<string, unknown>;
+  filters: Filters;
   view: string;
   navigate: (tab: string, product?: string, view?: string) => void;
 }) {
@@ -4241,6 +4269,7 @@ function Inventory({ data, view, navigate }: {
   ];
   const active = views.some(([value]) => value === view) ? view : "";
   const flagged = attention.filter((row) => row.kind === active);
+  const activeLabel = views.find(([key]) => key === active)?.[1] || "";
   const recent = (data.recent || []) as Row[];
   const product = (r: Record<string, unknown>) => <>
     {r.product_key ? <button className="detail-link" onClick={() => navigate("product-workspace", String(r.product_key))}>
@@ -4283,12 +4312,10 @@ function Inventory({ data, view, navigate }: {
         "Señales de la última captura. La demanda usa ventas comerciales netas de 90 días cerrados."}</p>
       {active === "idle" && flagged.length > 0 &&
         <p className="muted">Valor total a costo reportado: <strong>{money(flagged[0].total_value)}</strong>.</p>}
-      <Table title={`${views.find(([key]) => key === active)?.[1]} · hasta 15 prioritarios`} items={flagged} columns={[
-        ["name", "Producto", product],
-        ["quantity", "Stock", (r) => number(num(r.quantity))],
-        ["units_90d", "Unidades netas · 90 días", (r) => number(num(r.units_90d))],
-        ["inventory_value", "Valor a costo", (r) => money(num(r.inventory_value))],
-      ]} />
+      <InventoryAttentionView
+        key={JSON.stringify([active, filters.product_key, filters.family, filters.warehouse_key])}
+        kind={active} title={activeLabel} filters={filters} flagged={flagged} product={product}
+      />
     </>}
     {active === "movements" && <>
       <p className="muted">Ajustes y transferencias del período. No representan las existencias actuales.</p>
@@ -4298,6 +4325,84 @@ function Inventory({ data, view, navigate }: {
         ["movement_direction", "Dirección", (r) => labelFor(String(r.movement_direction))],
         ["quantity_delta", "Unidades", (r) => number(num(r.quantity_delta))],
       ]} />
+    </>}
+  </>;
+}
+
+type InventoryProductCell = (row: Record<string, unknown>) => ReactNode;
+
+function InventoryAttentionTable({ title, items, product }: {
+  title: string; items: Row[]; product: InventoryProductCell;
+}) {
+  return <Table title={title} items={items} columns={[
+    ["name", "Producto", product],
+    ["quantity", "Stock", (r) => number(num(r.quantity))],
+    ["units_90d", "Unidades netas · 90 días", (r) => number(num(r.units_90d))],
+    ["inventory_value", "Valor a costo", (r) => money(num(r.inventory_value))],
+  ]} />;
+}
+
+function InventoryAttentionView({ title, kind, filters, flagged, product }: {
+  title: string; kind: string; filters: Filters; flagged: Row[]; product: InventoryProductCell;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const total = Number(flagged[0]?.total_rows ?? 0);
+  return <>
+    {(expanded || total > 15) && <div className="operation-actions">
+      {expanded ? <button type="button" onClick={() => setExpanded(false)}>Volver a prioritarios</button>
+        : <button type="button" onClick={() => setExpanded(true)}>
+          Ver los {number(total)}
+        </button>}
+    </div>}
+    {expanded
+      ? <InventoryAttentionPages kind={kind} title={title} filters={filters} product={product} />
+      : <InventoryAttentionTable title={`${title} · hasta 15 prioritarios`} items={flagged} product={product} />}
+  </>;
+}
+
+type AttentionPage = { items: Row[]; offset: number; limit: number; total: number };
+
+function InventoryAttentionPages({ title, kind, filters, product }: {
+  title: string; kind: string; filters: Filters; product: InventoryProductCell;
+}) {
+  const [draft, setDraft] = useState("");
+  const [search, setSearch] = useState("");
+  const [offset, setOffset] = useState(0);
+  const path = `/analytics/inventory/attention${query({
+    product_key: filters.product_key, family: filters.family, warehouse_key: filters.warehouse_key,
+  }, { kind, search, offset })}`;
+  const resource = useResource<AttentionPage>(path);
+  const page = resource.data;
+  return <>
+    <form className="operation-actions" role="search" onSubmit={(event) => {
+      event.preventDefault();
+      setSearch(draft.trim());
+      setOffset(0);
+    }}>
+      <label>
+        Buscar por nombre o referencia
+        <input type="search" maxLength={160} value={draft} onChange={(event) => setDraft(event.target.value)} />
+      </label>
+      <button type="submit">Buscar</button>
+      {search && <button type="button" onClick={() => {
+        setDraft(""); setSearch(""); setOffset(0);
+      }}>Limpiar búsqueda</button>}
+    </form>
+    <State {...resource} />
+    {resource.error && <button type="button" onClick={resource.refresh}>Reintentar</button>}
+    {!resource.loading && !resource.error && page && <>
+      <p className="muted" aria-live="polite">{page.total > 0
+        ? `Mostrando ${number(page.offset + 1)}–${number(page.offset + page.items.length)} de ${number(page.total)}`
+        : "No se encontraron referencias."}</p>
+      <InventoryAttentionTable title={`${title} · lista completa`} items={page.items} product={product} />
+      {page.total > page.limit && (
+        <nav className="operation-actions" aria-label="Páginas de alertas de inventario">
+          <button type="button" disabled={page.offset === 0}
+            onClick={() => setOffset(Math.max(0, page.offset - page.limit))}>Anterior</button>
+          <button type="button" disabled={page.offset + page.limit >= page.total}
+            onClick={() => setOffset(page.offset + page.limit)}>Siguiente</button>
+        </nav>
+      )}
     </>}
   </>;
 }

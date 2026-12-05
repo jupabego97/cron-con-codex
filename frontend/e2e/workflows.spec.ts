@@ -71,7 +71,15 @@ test("login → consultas reales → captura auditada de los módulos", async ({
     page.getByText("Guardado correctamente.", { exact: true }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Abastecimiento", exact: true }).click();
+  await page.getByLabel("Buscar proveedor").fill("sin compras");
+  await expect(page.getByRole("button", { name: "Proveedor de prueba", exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "Proveedor sin compras", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Qué comprar" })).toBeVisible();
+  await expect(page.getByText("Sin referencias vinculadas en esta moneda.")).toBeVisible();
+  await page.getByRole("button", { name: "Todos los proveedores" }).click();
   await page.getByRole("button", { name: "Proveedor de prueba", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Qué comprar" })).toBeVisible();
+  await page.getByRole("button", { name: "Historial del proveedor" }).click();
   await expect(page.getByRole("heading", {
     name: "Referencias compradas a este proveedor",
   })).toBeVisible();

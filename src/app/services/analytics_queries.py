@@ -163,7 +163,8 @@ class AnalyticsQueryService:
         return self._sales_metrics(filters)
 
     def inventory_attention(
-        self, filters: AnalyticsFilters, *, as_of: date
+        self, filters: AnalyticsFilters, *, as_of: date, kind: str | None = None,
+        search: str = "", offset: int = 0, limit: int = 15,
     ) -> list[dict[str, Any]]:
         """Rank review candidates using the latest snapshot and 90 completed days."""
         clauses = ["f.product_key IS NOT NULL"]
@@ -178,6 +179,15 @@ class AnalyticsQueryService:
         if filters.family is not None:
             clauses.append("COALESCE(p.family_name,'SIN FAMILIA')=:family")
             params["family"] = filters.family
+        term = search.strip()
+        if term:
+            clauses.append("(p.name ILIKE :term ESCAPE '!' OR p.reference ILIKE :term ESCAPE '!')")
+            params["term"] = "%" + term.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+        kind_scope = ""
+        if kind is not None:
+            kind_scope = "AND kind=:kind"
+            params["kind"] = kind
+        params.update({"offset": offset, "end_rank": offset + limit})
         sale_scope = "AND s.warehouse_key=:warehouse_key" if filters.warehouse_key else ""
         return self._rows(
             f"""
@@ -222,12 +232,29 @@ class AnalyticsQueryService:
                            CASE WHEN kind='idle' THEN inventory_value END DESC NULLS LAST,
                            CASE WHEN kind='stockout' THEN units_90d END DESC NULLS LAST,
                            quantity, product_key) AS rank
-                FROM flagged WHERE kind IS NOT NULL
+                FROM flagged WHERE kind IS NOT NULL {kind_scope}
             )
-            SELECT * FROM ranked WHERE rank<=15 ORDER BY kind,rank
+            SELECT * FROM ranked WHERE rank>:offset AND rank<=:end_rank ORDER BY kind,rank
             """,
             params,
         )
+
+    def inventory_attention_page(
+        self, filters: AnalyticsFilters, *, kind: str, search: str, offset: int, limit: int
+    ) -> dict[str, Any]:
+        today = datetime.now(ZoneInfo(BUSINESS_TIMEZONE)).date()
+        options = {"as_of": today, "kind": kind, "search": search, "limit": limit}
+        items = self.inventory_attention(filters, offset=offset, **options)
+        if offset and not items:
+            # The latest capture can remove rows while someone is paging.
+            offset = 0
+            items = self.inventory_attention(filters, offset=0, **options)
+        return {
+            "items": items,
+            "total": items[0]["total_rows"] if items else 0,
+            "offset": offset,
+            "limit": limit,
+        }
 
     def sales(self, filters: AnalyticsFilters) -> dict[str, Any]:
         return {

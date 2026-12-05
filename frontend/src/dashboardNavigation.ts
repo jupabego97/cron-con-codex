@@ -5,7 +5,7 @@ export const labels = {
   overview: "Resumen por período",
   sales: "Ventas",
   purchases: "Compras",
-  suppliers: "Compras y proveedores",
+  suppliers: "Proveedores",
   payments: "Pagos registrados",
   customers: "Clientes",
   "product-workspace": "Productos",
