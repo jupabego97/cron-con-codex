@@ -38,6 +38,17 @@ def _freight(goods: Decimal, policy: dict) -> Decimal:
         return Decimal(0)
     return Decimal(str(policy.get("shipping_cost") or 0))
 
+
+SUPPLIER_ORDER_SQL = """
+    SELECT po.tenant_id,po.alegra_id,po.provider_alegra_id,po.document_number,po.order_date
+    FROM purchase_orders po LEFT JOIN purchase_order_tracking t
+      ON t.tenant_id=po.tenant_id AND t.order_alegra_id=po.alegra_id
+    WHERE po.tenant_id=:tenant_id AND NOT po.is_deleted AND po.status IN ('open','closed')
+      AND COALESCE(t.stage,'')<>'cancelled' AND po.order_date<=:as_of
+      AND COALESCE(po.currency_code,'COP')=:currency_code
+"""
+
+
 SERVICE_LEVELS = {
     ("A", "X"): Decimal("0.97"),
     ("A", "Y"): Decimal("0.95"),
@@ -144,6 +155,12 @@ class ProcurementPlanningService:
         options = self._supplier_options(
             as_of=as_of, currency_code=currency_code, include_configured=True,
         )
+        cycles = self._supplier_cycles(as_of, currency_code) if suppliers else {}
+        for choices in options.values():
+            for choice in choices:
+                cycle = cycles.get(choice["supplier_key"])
+                if cycle:
+                    choice["order_cycle_days"] = cycle["days"]
         budget_args = {
             "weekly_budget": weekly_budget,
             "review_cycle_days": review_cycle_days,
@@ -172,6 +189,9 @@ class ProcurementPlanningService:
         detail: list[dict[str, Any]] = []
         for supplier in suppliers:
             supplier_options = by_supplier[supplier["supplier_key"]]
+            supplier["cycle"] = cycles.get(supplier["supplier_key"], {
+                "days": review_cycle_days, "source": "fallback", "intervals": 0,
+            })
             lines = self._recommend(
                 products={key: products[key] for key in supplier_options},
                 forecasts=forecasts, supplier_options=supplier_options,
@@ -179,7 +199,30 @@ class ProcurementPlanningService:
             )
             relevant = []
             for line in lines:
-                if line["decision"] in {"no_reorder", "covered"}:
+                product = products[line["product_key"]]
+                stock = line["quantity_on_hand"]
+                coverage = line["coverage_days"]
+                if not product["has_snapshot_stock"] or stock < 0:
+                    stock_status = "unknown"
+                elif stock == 0:
+                    stock_status = "out"
+                elif coverage is not None and coverage <= line["forecast_horizon_days"]:
+                    stock_status = "low"
+                else:
+                    stock_status = "available"
+                line["stock_status"] = stock_status
+                choice = supplier_options[line["product_key"]][0]
+                line["supplier_last_order_date"] = choice["last_order_date"]
+                line["supplier_last_order_quantity"] = choice["last_order_quantity"]
+                line["supplier_last_bill_date"] = choice["last_purchase_date"]
+                line["lead_time_source"] = (
+                    "policy" if choice["lead_time_days"] is not None
+                    else "receipts" if choice["observed_lead_days"] is not None
+                    else "policy" if choice["default_lead_time_days"] is not None else "fallback"
+                )
+                if line["decision"] == "no_reorder" or (
+                    line["decision"] == "covered" and stock_status not in {"out", "low"}
+                ):
                     continue
                 preferred = primary[line["product_key"]]
                 if line["decision"] in purchase_decisions:
@@ -194,11 +237,12 @@ class ProcurementPlanningService:
                         line["preferred_supplier"] = preferred["supplier"]
                 relevant.append(line)
             relevant.sort(key=lambda line: (
+                {"out": 0, "low": 1}.get(line["stock_status"], 2),
                 rank.get(line["decision"], len(rank)), -line["priority_score"], line["product_key"],
             ))
             supplier["linked_products"] = len(supplier_options)
             supplier["opportunity_count"] = sum(line["decision"] in rank for line in relevant)
-            supplier["review_count"] = len(relevant) - supplier["opportunity_count"]
+            supplier["review_count"] = sum(line["decision"] not in rank and line["decision"] != "covered" for line in relevant)
             if supplier_key is not None:
                 detail = relevant
         return {
@@ -207,8 +251,62 @@ class ProcurementPlanningService:
             "weekly_budget": weekly_budget,
             "data_quality": quality,
             "suppliers": suppliers,
+            "recent_documents": self._recent_supplier_documents(as_of, currency_code, supplier_key)
+            if supplier_key is not None else [],
             "lines": detail,
         }
+
+    def _supplier_cycles(self, as_of: date, currency: str) -> dict[int, dict]:
+        rows = self._rows(f"""
+            WITH orders AS ({SUPPLIER_ORDER_SQL}), dates AS (
+                SELECT provider_alegra_id,order_date AS activity_date,'orders' source FROM orders
+                WHERE order_date>=:start
+                UNION
+                SELECT provider_alegra_id,issue_date,'bills' FROM purchase_bills
+                WHERE tenant_id=:tenant_id AND NOT is_deleted AND status IN ('open','closed')
+                  AND issue_date BETWEEN :start AND :as_of AND COALESCE(currency_code,'COP')=:currency_code
+            ), gaps AS (
+                SELECT *,activity_date-lag(activity_date) OVER w gap,
+                  row_number() OVER (PARTITION BY provider_alegra_id,source ORDER BY activity_date DESC) recent
+                FROM dates WINDOW w AS (PARTITION BY provider_alegra_id,source ORDER BY activity_date)
+            )
+            SELECT DISTINCT ON (c.key) c.key,source,count(*) intervals,
+                   ceil(percentile_cont(0.5) WITHIN GROUP (ORDER BY gap))::integer days
+            FROM gaps JOIN dim_contact c ON c.tenant_id=:tenant_id AND c.alegra_id=gaps.provider_alegra_id
+            WHERE recent<=8 AND gap IS NOT NULL
+            GROUP BY c.key,source HAVING count(*)>=2 ORDER BY c.key,(source='orders') DESC
+            """, {"as_of": as_of, "start": as_of - timedelta(days=365), "currency_code": currency})
+        return {row["key"]: row for row in rows}
+
+    def _recent_supplier_documents(self, as_of: date, currency: str, supplier_key: int) -> list[dict]:
+        # Order dates and invoice dates have different meanings. Display invoices only as a fallback.
+        bills = """
+            SELECT tenant_id,alegra_id,provider_alegra_id,document_number,issue_date AS order_date
+            FROM purchase_bills WHERE tenant_id=:tenant_id AND NOT is_deleted AND status IN ('open','closed')
+              AND issue_date<=:as_of AND COALESCE(currency_code,'COP')=:currency_code
+        """
+        params = {"supplier_key": supplier_key, "as_of": as_of, "currency_code": currency}
+        for source, documents, lines in (
+            ("order", SUPPLIER_ORDER_SQL, "purchase_order_lines"), ("bill", bills, "purchase_bill_lines"),
+        ):
+            rows = self._rows(f"""
+                WITH documents AS ({documents}), recent AS (
+                    SELECT o.* FROM documents o JOIN dim_contact c
+                      ON c.tenant_id=o.tenant_id AND c.alegra_id=o.provider_alegra_id
+                    WHERE c.key=:supplier_key ORDER BY order_date DESC,o.alegra_id DESC LIMIT 5
+                )
+                SELECT :source AS source,o.alegra_id,o.document_number,o.order_date AS document_date,
+                       COALESCE(jsonb_agg(jsonb_build_object(
+                         'name',COALESCE(l.item_name,l.item_alegra_id,'Sin nombre'),
+                         'quantity',l.quantity) ORDER BY l.line_number)
+                         FILTER (WHERE l.line_number IS NOT NULL),'[]'::jsonb) lines
+                FROM recent o LEFT JOIN {lines} l
+                  ON l.tenant_id=o.tenant_id AND l.document_alegra_id=o.alegra_id
+                GROUP BY o.alegra_id,o.document_number,o.order_date ORDER BY o.order_date DESC,o.alegra_id DESC
+                """, {**params, "source": source})
+            if rows:
+                return rows
+        return []
 
     def _supplier_directory(self, supplier_key: int | None) -> list[dict[str, Any]]:
         return self._rows(
@@ -808,8 +906,8 @@ class ProcurementPlanningService:
         self, *, as_of: date, currency_code: str, include_configured: bool = False,
     ) -> dict[int, list[dict[str, Any]]]:
         rows = self._rows(
-            """
-            WITH supplier_stats_as_of AS (
+            f"""
+            WITH workspace_orders AS ({SUPPLIER_ORDER_SQL}), supplier_stats_as_of AS (
               SELECT f.tenant_id,f.product_key,f.provider_key supplier_key,
                      COALESCE(f.currency_code,'COP') currency_code,
                      count(*)::integer purchase_line_count,
@@ -844,12 +942,26 @@ class ProcurementPlanningService:
                        ORDER BY s.purchase_line_count DESC,s.purchased_units DESC,
                                 s.last_purchase_date DESC,s.supplier_key)::integer frequency_rank
               FROM supplier_stats_as_of s
+            ), order_products AS (
+              SELECT o.tenant_id,p.key product_key,c.key supplier_key,o.order_date,o.alegra_id,
+                     sum(l.quantity) units
+              FROM workspace_orders o
+              JOIN purchase_order_lines l ON l.tenant_id=o.tenant_id AND l.document_alegra_id=o.alegra_id
+              JOIN dim_product p ON p.tenant_id=o.tenant_id AND p.alegra_id=l.item_alegra_id
+              JOIN dim_contact c ON c.tenant_id=o.tenant_id AND c.alegra_id=o.provider_alegra_id
+              WHERE :include_configured AND l.quantity>0
+              GROUP BY o.tenant_id,p.key,c.key,o.order_date,o.alegra_id
+            ), last_orders AS (
+              SELECT DISTINCT ON (product_key,supplier_key) * FROM order_products
+              ORDER BY product_key,supplier_key,order_date DESC,alegra_id DESC
             ), supplier_catalog AS (
               SELECT tenant_id,product_key,supplier_key,currency_code FROM supplier_stats_as_of
               UNION
               SELECT tenant_id,product_key,supplier_key,currency_code FROM supplier_product_policies
               WHERE :include_configured AND tenant_id=:tenant_id AND currency_code=:currency_code
                 AND active
+              UNION
+              SELECT tenant_id,product_key,supplier_key,:currency_code FROM last_orders
             ), receipt_lines AS (
               SELECT tenant_id,order_alegra_id,line_number,item_alegra_id,sum(accepted_quantity) accepted,
                 max(received_on) received_on FROM purchase_receipts
@@ -890,6 +1002,7 @@ class ProcurementPlanningService:
             )
             SELECT s.product_key,s.supplier_key,c.name supplier,h.average_unit_cost,
                    h.last_unit_cost,h.last_purchase_date,h.last_cost_date,
+                   lo.order_date AS last_order_date,lo.units AS last_order_quantity,
                    COALESCE(h.purchase_line_count,0) purchase_line_count,
                    h.line_share_pct,h.frequency_rank,
                    COALESCE(perf.completed_orders,0) completed_orders,
@@ -901,6 +1014,8 @@ class ProcurementPlanningService:
                    srp.default_lead_time_days,srp.max_wait_days
             FROM supplier_catalog s JOIN dim_contact c
               ON c.tenant_id=s.tenant_id AND c.key=s.supplier_key
+            LEFT JOIN last_orders lo ON lo.tenant_id=s.tenant_id AND lo.product_key=s.product_key
+              AND lo.supplier_key=s.supplier_key
             LEFT JOIN ranked_supplier_stats h ON h.tenant_id=s.tenant_id
               AND h.product_key=s.product_key AND h.supplier_key=s.supplier_key
               AND h.currency_code=s.currency_code
@@ -991,7 +1106,8 @@ class ProcurementPlanningService:
             options = supplier_options.get(key, [])
             supplier = options[0] if options else {}
             lead_days = _lead_time(supplier)
-            horizon = lead_days + review_cycle_days
+            cycle_days = supplier.get("order_cycle_days", review_cycle_days)
+            horizon = lead_days + cycle_days
             expected = forecast.daily_forecast * Decimal(horizon)
             safety = Z_VALUES[forecast.service_level] * Decimal(
                 str(math.sqrt(float(max(expected, 0))))
@@ -1108,7 +1224,7 @@ class ProcurementPlanningService:
                     "expected_horizon_demand": str(expected),
                     "safety_stock": str(safety),
                     "lead_time_days": lead_days,
-                    "review_cycle_days": review_cycle_days,
+                    "review_cycle_days": cycle_days,
                     "last_purchase_date": product.get("last_purchase_date"),
                     "last_purchase_quantity": product.get("last_purchase_quantity"),
                     "last_purchase_supplier": product.get("last_purchase_supplier"),
