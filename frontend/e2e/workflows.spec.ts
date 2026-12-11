@@ -79,6 +79,9 @@ test("login → consultas reales → captura auditada de los módulos", async ({
   await page.getByRole("button", { name: "Todos los proveedores" }).click();
   await page.getByRole("button", { name: "Proveedor de prueba", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Qué comprar" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Tiempo entre pedidos" })).toBeVisible();
+  await page.getByText(/^Pedido PO ·/).click();
+  await expect(page.getByText("Computador de prueba ·")).toContainText("4 u.");
   await page.getByRole("button", { name: "Historial del proveedor" }).click();
   await expect(page.getByRole("heading", {
     name: "Referencias compradas a este proveedor",

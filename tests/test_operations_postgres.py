@@ -1,8 +1,10 @@
 """Real PostgreSQL contracts; only an explicitly selected test database is allowed."""
 
 import os
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from math import ceil
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -346,14 +348,119 @@ def test_supplier_workspace_keeps_alternatives_and_budget_exclusions(populated, 
     assert alternative["recommended_quantity"] % 6 == 0
     assert alternative["unit_cost"] == 450
     assert alternative["supplier_cost_date"] == prior_purchase
+    assert alternative["stock_status"] == "out"
+    (bill,) = service._recent_supplier_documents(today, "COP", keys["ALT"])
+    assert (bill["source"], bill["alegra_id"], bill["document_date"]) == (
+        "bill",
+        "B-ALT",
+        prior_purchase,
+    )
+    assert bill["lines"][0]["quantity"] == 4
     unknown_cost, = service.supplier_workspace(
         **args, weekly_budget=Decimal(100_000), supplier_key=keys["NEW"],
     )["lines"]
     assert unknown_cost["decision"] == "review_cost"
     assert unknown_cost["unit_cost"] == 0
-    assert session.execute(text(
-        "SELECT count(*) FROM purchase_plan_runs WHERE tenant_id=:tenant"
-    ), {"tenant": tenant}).scalar_one() == 0
+    assert (
+        session.execute(
+            text("SELECT count(*) FROM purchase_plan_runs WHERE tenant_id=:tenant"),
+            {"tenant": tenant},
+        ).scalar_one()
+        == 0
+    )
+
+
+def test_supplier_order_cadence_drives_horizon_and_respects_transit(populated, monkeypatch):
+    session, tenant, product = populated
+    today = business_today()
+    supplier = session.execute(
+        text("SELECT key FROM dim_contact WHERE tenant_id=:tenant"), {"tenant": tenant}
+    ).scalar_one()
+    for resource, entries in (
+        ("bill", [("B1", 9, "COP", "closed"), ("B2", 18, "COP", "closed")]),
+        (
+            "purchase_order",
+            [
+                ("P1", 14, "COP", "closed"),
+                ("P1b", 14, "COP", "closed"),
+                ("P2", 28, "COP", "closed"),
+                ("P-other-currency", 3, "USD", "closed"),
+                ("P-void", 8, "COP", "void"),
+                ("P-future", -2, "COP", "open"),
+                ("P-old", 400, "COP", "closed"),
+                ("P-cancel", 5, "COP", "open"),
+            ],
+        ),
+    ):
+        persist_resource_batch(
+            session,
+            tenant_id=tenant,
+            resource=resource,
+            payloads=[
+                {
+                    "id": doc,
+                    "date": (today - timedelta(days=days)).isoformat(),
+                    "status": status,
+                    "provider": {"id": "SUP"},
+                    "currency": {"code": currency},
+                    "purchases": {"items": [{"item": {"id": "PC"}, "quantity": 2, "price": 600}]},
+                }
+                for doc, days, currency, status in entries
+            ],
+        )
+    session.execute(
+        text("""INSERT INTO purchase_order_tracking(tenant_id,order_alegra_id,stage)
+                            VALUES (:tenant,'P-cancel','cancelled')"""),
+        {"tenant": tenant},
+    )
+    service = ProcurementPlanningService(session=session, tenant_id=tenant)
+    cycles = service._supplier_cycles(today, "COP")
+    assert (
+        cycles[supplier]["days"],
+        cycles[supplier]["source"],
+        cycles[supplier]["intervals"],
+    ) == (14, "orders", 2)
+    documents = service._recent_supplier_documents(today, "COP", supplier)
+    assert [d["alegra_id"] for d in documents] == ["PO", "P1b", "P1", "P2", "P-old"]
+    assert documents[0]["lines"][0]["quantity"] == 4
+    products = service._product_inputs(as_of=today, currency_code="COP", snapshot_run_id=None)
+    assert products[product]["quantity_in_transit"] == 3  # Four ordered, one already billed.
+    products[product].update(has_snapshot_stock=True, quantity_on_hand=Decimal(2))
+    forecasts = service._forecast_products(products, as_of=today)
+    forecasts[product] = replace(forecasts[product], daily_forecast=Decimal(1))
+    monkeypatch.setattr(
+        service, "_planning_inputs", lambda *args, **kw: ({"ready": True}, products, forecasts)
+    )
+    args = dict(
+        as_of=today,
+        currency_code="COP",
+        weekly_budget=Decimal(100_000),
+        review_cycle_days=7,
+        supplier_key=supplier,
+    )
+    (line,) = service.supplier_workspace(**args)["lines"]
+    assert (line["supplier_last_order_date"], line["supplier_last_order_quantity"]) == (today, 4)
+    assert line["stock_status"] == "low" and line["coverage_days"] == 2
+    assert (
+        line["forecast_horizon_days"] == 21
+        and line["explanation"]["expected_horizon_demand"] == "21"
+    )
+    assert line["recommended_quantity"] == ceil(line["target_stock"] - 5)
+    products[product].update(quantity_on_hand=0, quantity_in_transit=100)
+    (covered,) = service.supplier_workspace(**args)["lines"]
+    assert (covered["stock_status"], covered["decision"], covered["recommended_quantity"]) == (
+        "out",
+        "covered",
+        0,
+    )
+    session.execute(
+        text("UPDATE purchase_orders SET is_deleted=true WHERE tenant_id=:tenant"),
+        {"tenant": tenant},
+    )
+    fallback = service.supplier_workspace(**args)
+    assert fallback["suppliers"][0]["cycle"]["source"] == "bills"
+    assert fallback["suppliers"][0]["cycle"]["days"] == 9
+    assert fallback["recent_documents"][0]["source"] == "bill"
 
 
 @pytest.mark.parametrize(
