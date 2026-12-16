@@ -336,6 +336,12 @@ def test_supplier_workspace_keeps_alternatives_and_budget_exclusions(populated, 
     deferred, = service.supplier_workspace(
         **args, weekly_budget=Decimal(0), supplier_key=keys["SUP"],
     )["lines"]
+    assert deferred["sales"]["period"] == 1
+    audit, = service.supplier_workspace(
+        **args, weekly_budget=Decimal(0), supplier_key=keys["SUP"], metric_scope="audit",
+    )["lines"]
+    assert audit["sales"]["period"] == 2
+    assert audit["recommended_quantity"] == deferred["recommended_quantity"]
     assert deferred["decision"] == "deferred_budget"
     assert deferred["recommended_quantity"] > 0
     alternative, = service.supplier_workspace(
@@ -361,6 +367,11 @@ def test_supplier_workspace_keeps_alternatives_and_budget_exclusions(populated, 
     )["lines"]
     assert unknown_cost["decision"] == "review_cost"
     assert unknown_cost["unit_cost"] == 0
+    comparison = service.supplier_comparison(keys["SUP"], "COP", today + timedelta(days=31), 7)
+    cut, = comparison["cuts"]
+    assert cut["cut"] == today
+    assert cut["current"]["products"] == 1
+    assert cut["previous"]["products"] == 1
     assert (
         session.execute(
             text("SELECT count(*) FROM purchase_plan_runs WHERE tenant_id=:tenant"),

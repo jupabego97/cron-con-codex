@@ -468,3 +468,56 @@ def test_ambiguous_purchase_order_response_is_never_resent() -> None:
     assert first_result["complete"] is False
     assert second_result["complete"] is False
     assert second_result["warnings"]
+
+
+@pytest.mark.parametrize("day,legacy", [(4, 42), (5, 14)])
+def test_weekday_forecast_sums_calendar_days_instead_of_repeating_tomorrow(day, legacy):
+    service = ProcurementPlanningService(session=None, tenant_id=uuid.uuid4())
+    cut = date(2026, 12, day)
+    dates = [cut - timedelta(days=i) for i in range(365)]
+    product = _product()
+    product["daily"] = {d: Decimal(3 if d.weekday() == 5 else 1) for d in dates}
+    old = service._forecast_products({1: product}, as_of=cut, baseline=True)[1]
+    forecast = service._forecast_products({1: product}, as_of=cut)[1]
+    assert old.demand(14) == legacy
+    assert forecast.demand(14) == 18
+    assert forecast.demand(8) == (12 if day == 4 else 10)
+    assert forecast.coverage(Decimal(9)) == 7
+    assert forecast.residual_sd == 0
+    line, = service._recommend(
+        products={1: product}, forecasts={1: forecast}, supplier_options={1: [_supplier()]},
+        weekly_budget=Decimal(100000000), review_cycle_days=7, blocked=False,
+        supplier_workspace=True,
+    )
+    assert line["recommended_quantity"] == 18
+
+
+def test_supplier_distinguishes_late_unknown_and_timely_orders():
+    service = ProcurementPlanningService(session=None, tenant_id=uuid.uuid4())
+    product = _product("1")
+    product.update(quantity_in_transit=Decimal(14), arrivals=[
+        {"days": 5, "units": 2}, {"days": 15, "units": 10}, {"days": None, "units": 2},
+    ])
+    line, = service._recommend(
+        products={1: product}, forecasts={1: _forecast()}, supplier_options={1: [_supplier()]},
+        weekly_budget=Decimal(10000000), review_cycle_days=7, blocked=False,
+        supplier_workspace=True,
+    )
+    assert line["supply"] == {
+        "late": 10, "counted": 4, "uncertain": 2, "shortage": Decimal("1.5"), "bridge": 0,
+    }
+    assert line["recommended_quantity"] == 6
+
+
+def test_delivery_after_stockout_requires_bridge_even_when_total_stock_is_enough():
+    service = ProcurementPlanningService(session=None, tenant_id=uuid.uuid4())
+    product = _product("2")
+    product.update(quantity_in_transit=Decimal(20), arrivals=[{"days": 10, "units": 20}])
+    line, = service._recommend(
+        products={1: product}, forecasts={1: _forecast()},
+        supplier_options={1: [{**_supplier(), "lead_time_days": 4}]},
+        weekly_budget=Decimal(10000000), review_cycle_days=7, blocked=False,
+        supplier_workspace=True,
+    )
+    assert line["supply"]["shortage"] == 0
+    assert line["recommended_quantity"] == 3

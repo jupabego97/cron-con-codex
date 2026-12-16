@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
+import statistics
 import uuid
 from collections import defaultdict
 from collections.abc import Iterator
@@ -87,6 +87,64 @@ class ForecastResult:
     history_days: int = 365
     observed_days: int = 0
     censored_stockout_days: int = 0
+    next_week: tuple[Decimal, ...] = ()
+    residual_sd: Decimal | None = None
+    inactive_days: int = 0
+
+    def demand(self, days: int) -> Decimal:
+        if not self.next_week:
+            return self.daily_forecast * days
+        weeks, extra = divmod(days, 7)
+        return sum(self.next_week) * weeks + sum(self.next_week[:extra])
+
+    def coverage(self, stock: Decimal) -> Decimal | None:
+        if self.daily_forecast <= 0:
+            return None
+        if not self.next_week or stock <= 0:
+            return stock / self.daily_forecast
+        weekly = sum(self.next_week)
+        weeks, remaining = divmod(stock, weekly)
+        if not remaining:
+            weeks -= 1
+            remaining = weekly
+        for offset, units in enumerate(self.next_week):
+            if units and units >= remaining:
+                return weeks * 7 + offset + remaining / units
+            remaining -= units
+        return (weeks + 1) * 7
+
+
+def _supply_position(product: dict, forecast: ForecastResult, horizon: int, lead: int) -> dict:
+    stock = max(Decimal(0), Decimal(str(product["quantity_on_hand"] or 0)))
+    total = Decimal(str(product["quantity_in_transit"] or 0))
+    # Legacy records with no ETA still count against duplicate purchases.
+    dated = product.get("arrivals") or []
+    timely = Decimal(0)
+    by_lead = Decimal(0)
+    uncertain = total
+    late = Decimal(0)
+    shortage = Decimal(0)
+    bridge = Decimal(0)
+    for arrival in dated:
+        offset = arrival["days"]
+        units = Decimal(str(arrival["units"]))
+        if offset is None or offset < 0 or units <= 0:
+            continue
+        uncertain -= units
+        if offset >= horizon:
+            late += units
+            continue
+        deficit = forecast.demand(offset) - stock - timely
+        if offset <= lead:
+            shortage = max(shortage, deficit)
+            by_lead += units
+        else:
+            # The new order can cover sales before an existing later delivery.
+            bridge = max(bridge, deficit)
+        timely += units
+    shortage = max(shortage, forecast.demand(lead) - stock - by_lead)
+    return {"late": late, "uncertain": max(uncertain, Decimal(0)), "bridge": bridge,
+            "shortage": shortage, "counted": total - late}
 
 
 class ProcurementPlanningService:
@@ -144,6 +202,7 @@ class ProcurementPlanningService:
     def supplier_workspace(
         self, *, as_of: date, currency_code: str, weekly_budget: Decimal,
         review_cycle_days: int, supplier_key: int | None = None,
+        from_date: date | None = None, to_date: date | None = None, metric_scope: str = "commercial",
     ) -> dict[str, Any] | None:
         """Show each supplier's opportunities without creating or reserving an order."""
         currency_code = currency_code.strip().upper() or "COP"
@@ -161,6 +220,7 @@ class ProcurementPlanningService:
                 cycle = cycles.get(choice["supplier_key"])
                 if cycle:
                     choice["order_cycle_days"] = cycle["days"]
+                    choice["cycle_sd"] = cycle["cycle_sd"]
         budget_args = {
             "weekly_budget": weekly_budget,
             "review_cycle_days": review_cycle_days,
@@ -192,6 +252,9 @@ class ProcurementPlanningService:
             supplier["cycle"] = cycles.get(supplier["supplier_key"], {
                 "days": review_cycle_days, "source": "fallback", "intervals": 0,
             })
+            cycle = supplier["cycle"]
+            if cycle.get("last_date"):
+                cycle["next_date"] = cycle["last_date"] + timedelta(days=cycle["days"])
             lines = self._recommend(
                 products={key: products[key] for key in supplier_options},
                 forecasts=forecasts, supplier_options=supplier_options,
@@ -220,9 +283,7 @@ class ProcurementPlanningService:
                     else "receipts" if choice["observed_lead_days"] is not None
                     else "policy" if choice["default_lead_time_days"] is not None else "fallback"
                 )
-                if line["decision"] == "no_reorder" or (
-                    line["decision"] == "covered" and stock_status not in {"out", "low"}
-                ):
+                if product["lifecycle"] != "active":
                     continue
                 preferred = primary[line["product_key"]]
                 if line["decision"] in purchase_decisions:
@@ -238,23 +299,135 @@ class ProcurementPlanningService:
                 relevant.append(line)
             relevant.sort(key=lambda line: (
                 {"out": 0, "low": 1}.get(line["stock_status"], 2),
-                rank.get(line["decision"], len(rank)), -line["priority_score"], line["product_key"],
+                line["supply"]["shortage"] <= 0, rank.get(line["decision"], len(rank)), -line["priority_score"], line["product_key"],
             ))
             supplier["linked_products"] = len(supplier_options)
             supplier["opportunity_count"] = sum(line["decision"] in rank for line in relevant)
-            supplier["review_count"] = sum(line["decision"] not in rank and line["decision"] != "covered" for line in relevant)
+            supplier["review_count"] = sum(line["decision"] not in rank and line["decision"] not in {"covered", "no_reorder"} for line in relevant)
+            supplier["out_count"] = sum(line["stock_status"] == "out" for line in relevant)
+            supplier["low_count"] = sum(line["stock_status"] == "low" for line in relevant)
             if supplier_key is not None:
                 detail = relevant
+        if supplier_key is not None and detail:
+            self._sales_context(detail, products, forecasts, as_of, currency_code, supplier_key,
+                                from_date or as_of - timedelta(days=29), to_date or as_of, metric_scope)
         return {
             "as_of_date": as_of,
             "currency_code": currency_code,
             "weekly_budget": weekly_budget,
             "data_quality": quality,
             "suppliers": suppliers,
+            "review_cycle_days": review_cycle_days,
             "recent_documents": self._recent_supplier_documents(as_of, currency_code, supplier_key)
             if supplier_key is not None else [],
             "lines": detail,
         }
+
+    def supplier_comparison(self, supplier_key: int, currency: str, as_of: date, cycle_days: int) -> dict:
+        """Independent historical orders, with identical starting balances and no incoming POs."""
+        cuts = self._rows("""
+            WITH cuts AS (
+              SELECT DISTINCT (r.finished_at AT TIME ZONE 'America/Bogota')::date AS cut
+              FROM inventory_snapshot_runs r
+              WHERE r.tenant_id=:tenant_id AND r.status='succeeded'
+                AND EXISTS (SELECT 1 FROM fact_inventory_snapshot f
+                            WHERE f.tenant_id=r.tenant_id AND f.snapshot_run_id=r.id)
+            )
+            SELECT max(cut) AS cut FROM cuts WHERE cut BETWEEN :first AND :last
+            GROUP BY date_trunc('month',cut) ORDER BY cut DESC LIMIT 3
+            """, {"first": as_of-timedelta(days=150), "last": as_of-timedelta(days=15)})
+        results = []
+        for row in cuts:
+            cut = row["cut"]
+            snapshot = self.data_quality(as_of=cut).get("snapshot_run_id")
+            if not snapshot:
+                continue
+            cadence = self._supplier_cycles(cut, currency).get(supplier_key, {})
+            cycle = cadence.get("days", cycle_days)
+            options = self._supplier_options(as_of=cut, currency_code=currency, include_configured=True)
+            choices = {key: [item] for key, items in options.items() for item in items
+                       if item["supplier_key"] == supplier_key and item["last_purchase_date"]
+                       and cycle + _lead_time(item) < (as_of-cut).days}
+            if not choices:
+                continue
+            for items in choices.values():
+                items[0]["cycle_sd"] = cadence.get("cycle_sd")
+            products = self._product_inputs(as_of=cut, currency_code=currency, snapshot_run_id=snapshot,
+                                            keys=list(choices))
+            products = {key: item for key, item in products.items() if item["has_snapshot_stock"]
+                        and item["quantity_on_hand"] >= 0 and item["lifecycle"] == "active"}
+            if not products:
+                continue
+            sales = defaultdict(dict)
+            end = cut + timedelta(days=cycle + max(_lead_time(items[0]) for items in choices.values()))
+            for sale in self._rows("""
+                SELECT f.product_key,d.calendar_date,sum(f.quantity) units,sum(f.margin_amount) margin,
+                       bool_and(f.margin_amount IS NOT NULL) costed
+                FROM fact_sales_line f JOIN dim_date d ON d.date_key=f.date_key
+                WHERE f.tenant_id=:tenant_id AND NOT f.is_deleted AND f.document_type='invoice'
+                  AND f.document_status IN ('open','closed') AND f.currency_code=:currency
+                  AND f.product_key=ANY(:keys) AND d.calendar_date>:cut AND d.calendar_date<=:end
+                GROUP BY f.product_key,d.calendar_date
+                """, {"currency": currency, "keys": list(products), "cut": cut, "end": end}):
+                sales[sale["product_key"]][(sale["calendar_date"]-cut).days] = sale
+            comparison = {"cut": cut, "cycle": cycle}
+            for baseline in (True, False):
+                forecasts = self._forecast_products(products, as_of=cut, baseline=baseline)
+                lines = self._recommend(products=products, forecasts=forecasts, supplier_options=choices,
+                                        weekly_budget=Decimal(0), review_cycle_days=cycle, blocked=False,
+                                        supplier_workspace=True, baseline=baseline)
+                comparison["previous" if baseline else "current"] = _simulate_order(lines, sales)
+            if comparison["current"]["products"]:
+                results.append(comparison)
+        return {"cuts": results}
+
+    def _sales_context(self, lines, products, forecasts, as_of, currency, supplier_key, first, last, scope):
+        rows = self._rows("""
+            WITH purchases AS (
+              SELECT f.product_key,d.calendar_date,sum(f.quantity) units
+              FROM fact_purchase_line f JOIN dim_date d ON d.date_key=f.date_key
+              WHERE f.tenant_id=:tenant_id AND f.provider_key=:supplier AND NOT f.is_deleted
+                AND f.document_status IN ('open','closed') AND COALESCE(f.currency_code,'COP')=:currency
+                AND d.calendar_date<=:as_of AND f.quantity>0
+              GROUP BY f.product_key,d.calendar_date
+            ), latest AS (
+              SELECT DISTINCT ON (product_key) * FROM purchases ORDER BY product_key,calendar_date DESC
+            ), sales AS (
+              SELECT f.product_key,d.calendar_date,f.quantity,f.document_type,
+                     f.document_status IN ('open','closed') valid
+              FROM fact_sales_line f JOIN dim_date d ON d.date_key=f.date_key
+              WHERE f.tenant_id=:tenant_id AND NOT f.is_deleted AND f.currency_code=:currency
+                AND d.calendar_date<=:as_of AND f.product_key=ANY(:keys)
+            )
+            SELECT COALESCE(s.product_key,p.product_key) product_key,p.calendar_date,p.units,
+              sum(s.quantity) FILTER (WHERE s.document_type='invoice' AND (s.valid OR :audit)
+                AND s.calendar_date BETWEEN :first AND :last) period_units,
+              sum(s.quantity) FILTER (WHERE s.valid AND s.document_type='invoice'
+                AND s.calendar_date>p.calendar_date) sold,
+              sum(abs(s.quantity)) FILTER (WHERE s.valid AND s.document_type='credit_note'
+                AND s.calendar_date>p.calendar_date) returned
+            FROM sales s FULL JOIN latest p ON p.product_key=s.product_key
+            GROUP BY COALESCE(s.product_key,p.product_key),p.calendar_date,p.units
+            """, {"supplier": supplier_key, "currency": currency, "first": first, "last": last,
+                  "audit": scope == "audit", "as_of": as_of, "keys": [line["product_key"] for line in lines]})
+        by_product = {row["product_key"]: row for row in rows}
+        for line in lines:
+            key = line["product_key"]
+            product = products[key]
+            forecast = forecasts[key]
+            row = by_product.get(key, {})
+            daily = product.get("daily", {})
+            units = {str(n): sum(q for day, q in daily.items() if 0 <= (as_of-day).days < n)
+                     for n in (15, 30, 60, 90, 180)}
+            previous = units["60"] - units["30"]
+            line["sales"] = {
+                "period": row.get("period_units") or 0, "windows": units,
+                "change": (units["30"] / previous - 1) * 100 if previous else None,
+                "purchase_date": row.get("calendar_date"), "purchased": row.get("units"),
+                "sold": row.get("sold") or 0, "returned": row.get("returned") or 0,
+                "stockout_days": forecast.censored_stockout_days,
+                "lost_estimate": forecast.daily_forecast * forecast.censored_stockout_days,
+            }
 
     def _supplier_cycles(self, as_of: date, currency: str) -> dict[int, dict]:
         rows = self._rows(f"""
@@ -270,7 +443,10 @@ class ProcurementPlanningService:
                   row_number() OVER (PARTITION BY provider_alegra_id,source ORDER BY activity_date DESC) recent
                 FROM dates WINDOW w AS (PARTITION BY provider_alegra_id,source ORDER BY activity_date)
             )
-            SELECT DISTINCT ON (c.key) c.key,source,count(*) intervals,
+            SELECT DISTINCT ON (c.key) c.key,source,count(*) intervals,max(activity_date) last_date,
+                   min(gap) shortest,max(gap) longest,
+                   CASE WHEN count(*)>=4 THEN LEAST(stddev_samp(gap),percentile_disc(0.5)
+                     WITHIN GROUP (ORDER BY gap)) ELSE 0 END cycle_sd,
                    ceil(percentile_cont(0.5) WITHIN GROUP (ORDER BY gap))::integer days
             FROM gaps JOIN dim_contact c ON c.tenant_id=:tenant_id AND c.alegra_id=gaps.provider_alegra_id
             WHERE recent<=8 AND gap IS NOT NULL
@@ -563,7 +739,8 @@ class ProcurementPlanningService:
         }
 
     def _product_inputs(
-        self, *, as_of: date, currency_code: str, snapshot_run_id: uuid.UUID | None
+        self, *, as_of: date, currency_code: str, snapshot_run_id: uuid.UUID | None,
+        keys: list[int] | None = None,
     ) -> dict[int, dict[str, Any]]:
         rows = self._rows(
             """
@@ -641,9 +818,10 @@ class ProcurementPlanningService:
                 AND r.line_number=l.line_number
                 AND r.item_alegra_id IS NOT DISTINCT FROM l.item_alegra_id
               WHERE l.tenant_id=:tenant_id GROUP BY l.tenant_id,l.document_alegra_id,l.item_alegra_id
-            ), transit AS (
+            ), pending AS (
               SELECT dp.key product_key,
-                     sum(GREATEST(COALESCE(pol.ordered,0)-GREATEST(COALESCE(bp.billed,0),pol.accepted),0)) in_transit
+                     COALESCE(tracking.expected_on,po.delivery_date)-CAST(:as_of AS date) eta,
+                     GREATEST(COALESCE(pol.ordered,0)-GREATEST(COALESCE(bp.billed,0),pol.accepted),0) units
               FROM purchase_orders po JOIN ordered_products pol
                 ON pol.tenant_id=po.tenant_id AND pol.document_alegra_id=po.alegra_id
               JOIN dim_product dp ON dp.tenant_id=po.tenant_id
@@ -655,14 +833,17 @@ class ProcurementPlanningService:
               WHERE po.tenant_id=:tenant_id AND po.is_deleted=false AND po.status='open'
                 AND :include_current_open_po=true AND po.order_date<=:as_of
                 AND COALESCE(tracking.stage,'pending_confirmation') NOT IN ('closed','cancelled')
-              GROUP BY dp.key
+            ), transit AS (
+              SELECT product_key,sum(units) in_transit,
+                     jsonb_agg(jsonb_build_object('days',eta,'units',units::text) ORDER BY eta) arrivals
+              FROM pending WHERE units>0 GROUP BY product_key
             )
             SELECT p.key product_key,p.alegra_id,p.name,p.reference,p.family_name,
                    COALESCE(profile.lifecycle,'active') lifecycle,profile.introduced_on,
                    profile.replacement_product_key,
                    COALESCE(stock.quantity_on_hand,0) quantity_on_hand,
                    stock.product_key IS NOT NULL has_snapshot_stock,
-                   COALESCE(transit.in_transit,0) quantity_in_transit,
+                   COALESCE(transit.in_transit,0) quantity_in_transit,transit.arrivals,
                    COALESCE(sales_totals.gross_units,0) gross_units,
                    COALESCE(sales_totals.revenue,0) revenue,
                    sales_totals.margin margin,
@@ -684,13 +865,14 @@ class ProcurementPlanningService:
             LEFT JOIN transit ON transit.product_key=p.key
             WHERE p.tenant_id=:tenant_id AND p.is_deleted=false
               AND (stock.product_key IS NOT NULL OR p.inventory_enabled=true)
+              AND (:all_keys OR p.key=ANY(CAST(:keys AS bigint[])))
             """,
             {
                 "as_of": as_of,
                 "history_from": as_of - timedelta(days=364),
                 "currency_code": currency_code,
                 "snapshot_run_id": snapshot_run_id,
-                "include_current_open_po": as_of == business_today(),
+                "include_current_open_po": as_of == business_today(), "keys": keys, "all_keys": keys is None,
             },
         )
         products = {int(row["product_key"]): row for row in rows}
@@ -703,12 +885,13 @@ class ProcurementPlanningService:
               AND f.document_status IN ('open','closed')
               AND f.currency_code=:currency_code
               AND d.calendar_date BETWEEN :history_from AND :as_of
+            AND (:all_keys OR f.product_key=ANY(CAST(:keys AS bigint[])))
             GROUP BY f.product_key,d.calendar_date
             """,
             {
                 "as_of": as_of,
                 "history_from": as_of - timedelta(days=364),
-                "currency_code": currency_code,
+                "currency_code": currency_code, "keys": keys, "all_keys": keys is None,
             },
         )
         for row in daily_rows:
@@ -720,8 +903,9 @@ class ProcurementPlanningService:
         availability = self._iter_rows("""SELECT p.key product_key,a.observed_on,a.positive_samples
           FROM product_daily_availability a JOIN dim_product p
             ON p.tenant_id=a.tenant_id AND p.alegra_id=a.item_alegra_id
-          WHERE a.tenant_id=:tenant_id AND a.observed_on BETWEEN :first AND :as_of""",
-          {"first": as_of-timedelta(days=364), "as_of": as_of})
+          WHERE a.tenant_id=:tenant_id AND a.observed_on BETWEEN :first AND :as_of
+            AND (:all_keys OR p.key=ANY(CAST(:keys AS bigint[])))""",
+          {"first": as_of-timedelta(days=364), "as_of": as_of, "keys": keys, "all_keys": keys is None})
         for row in availability:
             if int(row["product_key"]) in products:
                 products[int(row["product_key"])].setdefault("availability", {})[row["observed_on"]] = row["positive_samples"] > 0
@@ -749,7 +933,7 @@ class ProcurementPlanningService:
         return dict(forecasts)
 
     def _forecast_products(
-        self, products: dict[int, dict[str, Any]], *, as_of: date
+        self, products: dict[int, dict[str, Any]], *, as_of: date, baseline: bool = False
     ) -> dict[int, ForecastResult]:
         ranked = sorted(
             products.values(), key=lambda row: Decimal(str(row.get("revenue") or 0)), reverse=True
@@ -818,9 +1002,24 @@ class ProcurementPlanningService:
             candidates = (
                 ("mean30", "ewma", "weekday") if xyz == "X" else ("croston_sba", "tsb", "mean90")
             )
+            if not baseline and xyz != "X" and len(nonzero) >= 8:
+                candidates += ("mean30",)
             scored = [self._backtest(name, series, dates) for name in candidates]
             selected = min(scored, key=lambda result: (result[1], abs(result[2])))
-            forecast = self._forecast_value(selected[0], series, dates)
+            week = ()
+            if not baseline and selected[0] == "weekday":
+                week = tuple(self._forecast_value("weekday", series, dates, as_of + timedelta(days=i))
+                             for i in range(1, 8))
+            forecast = sum(week) / 7 if week else self._forecast_value(selected[0], series, dates)
+            errors = []
+            if not baseline and forecast > 0 and len(nonzero) >= 8 and len(series) >= 56:
+                self._backtest(selected[0], series, dates, residuals=errors)
+            inactive = 0
+            for day in reversed(calendar_dates):
+                if product.get("daily", {}).get(day, 0) > 0:
+                    break
+                if observations.get(day):
+                    inactive += 1
             actual_total = sum(series[-56:], Decimal(0))
             confidence = (
                 "alta"
@@ -835,6 +1034,8 @@ class ProcurementPlanningService:
                 demand_pattern=pattern,
                 model_name=selected[0],
                 daily_forecast=max(forecast, Decimal(0)),
+                next_week=week, inactive_days=0 if baseline else inactive,
+                residual_sd=statistics.stdev(errors) if len(errors) >= 28 else None,
                 wape=selected[1] if actual_total > 0 else None,
                 bias=selected[2],
                 service_level=SERVICE_LEVELS[(abc.get(key, "C"), xyz)],
@@ -847,7 +1048,7 @@ class ProcurementPlanningService:
         return results
 
     def _backtest(
-        self, name: str, series: list[Decimal], dates: list[date]
+        self, name: str, series: list[Decimal], dates: list[date], *, residuals: list | None = None
     ) -> tuple[str, Decimal, Decimal]:
         errors = Decimal(0)
         signed = Decimal(0)
@@ -858,9 +1059,12 @@ class ProcurementPlanningService:
         for cutoff in cutoffs:
             train = series[:cutoff]
             train_dates = dates[:cutoff]
+            fixed = None if name == "weekday" else self._forecast_value(name, train, train_dates)
             for position in range(cutoff, min(cutoff + 14, len(series))):
-                prediction = self._forecast_value(name, train, train_dates, dates[position])
+                prediction = fixed if fixed is not None else self._forecast_value(name, train, train_dates, dates[position])
                 observation = series[position]
+                if residuals is not None:
+                    residuals.append(observation - prediction)
                 errors += abs(observation - prediction)
                 signed += prediction - observation
                 actual += observation
@@ -989,7 +1193,8 @@ class ProcurementPlanningService:
                   FILTER(WHERE complete AND expected_on IS NOT NULL) on_time_rate,
                 sum(accepted) FILTER(WHERE last_receipt IS NOT NULL)
                   /NULLIF(sum(ordered) FILTER(WHERE last_receipt IS NOT NULL),0) fill_rate,
-                avg(last_receipt-order_date) FILTER(WHERE complete) observed_lead_days
+                avg(last_receipt-order_date) FILTER(WHERE complete) observed_lead_days,
+                stddev_samp(last_receipt-order_date) FILTER(WHERE complete) lead_sd
               FROM observed_orders GROUP BY product_key,supplier_key
             ), terms AS (
               SELECT dc.key supplier_key,avg(pb.due_date-pb.issue_date) payment_days
@@ -1006,7 +1211,7 @@ class ProcurementPlanningService:
                    COALESCE(h.purchase_line_count,0) purchase_line_count,
                    h.line_share_pct,h.frequency_rank,
                    COALESCE(perf.completed_orders,0) completed_orders,
-                   perf.on_time_rate,perf.fill_rate,perf.observed_lead_days,
+                   perf.on_time_rate,perf.fill_rate,perf.observed_lead_days,perf.lead_sd,
                    terms.payment_days,
                    spp.minimum_order_quantity,spp.pack_size,spp.lead_time_days,
                    COALESCE(spp.is_preferred,false) is_preferred,
@@ -1096,6 +1301,7 @@ class ProcurementPlanningService:
         review_cycle_days: int,
         blocked: bool,
         supplier_workspace: bool = False,
+        baseline: bool = False,
     ) -> list[dict[str, Any]]:
         candidates = []
         opportunities = []
@@ -1108,13 +1314,21 @@ class ProcurementPlanningService:
             lead_days = _lead_time(supplier)
             cycle_days = supplier.get("order_cycle_days", review_cycle_days)
             horizon = lead_days + cycle_days
-            expected = forecast.daily_forecast * Decimal(horizon)
-            safety = Z_VALUES[forecast.service_level] * Decimal(
-                str(math.sqrt(float(max(expected, 0))))
-            )
+            expected = forecast.demand(horizon)
+            variance = expected
+            if supplier_workspace and forecast.residual_sd is not None:
+                variance = forecast.residual_sd ** 2 * horizon
+            if supplier_workspace and not baseline and supplier.get("completed_orders", 0) >= 3:
+                variance += (forecast.daily_forecast * (supplier.get("lead_sd") or 0)) ** 2
+            if supplier_workspace and not baseline:
+                variance += (forecast.daily_forecast * (supplier.get("cycle_sd") or 0)) ** 2
+            safety = Z_VALUES[forecast.service_level] * max(variance, Decimal(0)).sqrt()
             target = expected + safety
-            stock_position = max(stock, Decimal(0)) + transit
+            supply = _supply_position(product, forecast, horizon, lead_days)
+            stock_position = max(stock, Decimal(0)) + (supply["counted"] if supplier_workspace else transit)
             base = max(target - stock_position, Decimal(0))
+            if supplier_workspace and not baseline:
+                base = max(base, supply["bridge"] - supply["uncertain"])
             minimum = Decimal(str(supplier.get("minimum_order_quantity") or 0))
             pack = Decimal(str(supplier.get("pack_size") or 1))
             quantity = max(base, minimum) if base > 0 else Decimal(0)
@@ -1123,7 +1337,7 @@ class ProcurementPlanningService:
             cost = supplier.get("last_unit_cost") or supplier.get("average_unit_cost")
             unit_cost = Decimal(str(cost or (0 if supplier_workspace else product.get("unit_cost") or 0)))
             value = quantity * unit_cost
-            coverage = stock / forecast.daily_forecast if forecast.daily_forecast > 0 else None
+            coverage = forecast.coverage(stock)
             unit_margin = Decimal(str(product.get("margin") or 0)) / max(
                 Decimal(str(product.get("gross_units") or 0)), Decimal(1)
             )
@@ -1138,6 +1352,8 @@ class ProcurementPlanningService:
                 if stock <= 0 and forecast.daily_forecast > 0
                 else Decimal(100) / max(coverage or Decimal("0.1"), Decimal("0.1"))
             )
+            if supplier_workspace and supply["shortage"] > 0:
+                urgency = max(urgency, Decimal(500))
             priority_score = urgency + forecast.daily_forecast * unit_margin / max(
                 unit_cost, Decimal(1)
             )
@@ -1147,10 +1363,14 @@ class ProcurementPlanningService:
                 value = Decimal(0)
             elif stock < 0:
                 decision = "reconcile"
-            elif supplier_workspace and quantity > 0 and product.get("has_snapshot_stock") is False:
+            elif supplier_workspace and product.get("has_snapshot_stock") is False:
                 decision = "review_stock"
-            elif forecast.gross_units <= 0 and stock > 0:
+            elif forecast.gross_units <= 0 and (stock > 0 or supplier_workspace):
                 decision = "no_reorder"
+                quantity = value = Decimal(0)
+            elif supplier_workspace and forecast.inactive_days >= 90:
+                decision = "review_demand"
+                quantity = value = Decimal(0)
             elif quantity <= 0:
                 decision = "covered"
             elif unit_cost <= 0:
@@ -1182,6 +1402,13 @@ class ProcurementPlanningService:
                 "last_purchase_document_id": product.get("last_purchase_document_id"),
                 "purchase_lot_reference": product.get("last_purchase_quantity"),
                 "daily_forecast": forecast.daily_forecast,
+                "next_week": forecast.next_week,
+                "supply": supply,
+                "inactive_days": forecast.inactive_days,
+                "cycle_variation": supplier.get("cycle_sd") or 0,
+                "lead_variation": supplier.get("lead_sd") if supplier.get("completed_orders", 0) >= 3 else None,
+                "empirical_reserve": supplier_workspace and forecast.residual_sd is not None,
+                "margin_per_cost": unit_margin / unit_cost if product.get("margin") is not None and unit_cost > 0 else None,
                 "forecast_horizon_days": horizon,
                 "target_stock": target,
                 "coverage_days": coverage,
@@ -1207,7 +1434,7 @@ class ProcurementPlanningService:
                 "free_shipping_threshold": supplier.get("free_shipping_threshold"),
                 "priority_score": priority_score,
                 "priority": "critical"
-                if stock <= 0 and forecast.daily_forecast > 0
+                if forecast.daily_forecast > 0 and (stock <= 0 or (supplier_workspace and supply["shortage"] > 0))
                 else "high"
                 if coverage is not None and coverage < Decimal(horizon)
                 else "normal",
@@ -1938,6 +2165,44 @@ class ProcurementPlanningService:
     def _one(self, statement: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
         rows = self._rows(statement, params)
         return rows[0] if rows else None
+
+
+def _simulate_order(lines: list[dict], sales: dict) -> dict:
+    missing = capital = investment = margin = excess = daily_units = Decimal(0)
+    products = gaps = 0
+    complete_margin = True
+    for line in lines:
+        cost = line["unit_cost"]
+        if cost <= 0:
+            continue
+        products += 1
+        quantity = line["recommended_quantity"]
+        investment += cost * quantity
+        balance = line["quantity_on_hand"]
+        lead = line["explanation"]["lead_time_days"]
+        horizon = line["forecast_horizon_days"]
+        history = sales.get(line["product_key"], {})
+        for day in range(1, horizon + 1):
+            if day == lead + 1:
+                balance += quantity
+            sale = history.get(day)
+            if sale and sale["units"] > 0:
+                units = sale["units"]
+                daily_units += units / horizon
+                filled = min(units, balance)
+                balance -= filled
+                missing += units - filled
+                gaps += int(filled < units)
+                if sale["costed"]:
+                    margin += sale["margin"] * filled / units
+                else:
+                    complete_margin = False
+            capital += balance * cost / horizon
+        excess += balance
+    return {"products": products, "missing": missing, "gaps": gaps, "investment": investment,
+            "average_capital": capital, "remaining": excess,
+            "coverage": excess / daily_units if daily_units else None,
+            "margin_return": margin / capital if capital and complete_margin else None}
 
 
 def _forecast_fingerprint(products: dict[int, dict[str, Any]]) -> str:

@@ -268,7 +268,9 @@ export default function App() {
             provider_key: filters.provider_key,
           })}`
         : supplierWorkspace
-          ? `/procurement/suppliers${query({}, {
+          ? `/procurement/suppliers${query(filters.provider_key ? {
+              from_date: filters.from_date, to_date: filters.to_date, metric_scope: filters.metric_scope,
+            } : {}, {
               weekly_budget: replenishmentParams.weekly_budget,
               review_cycle_days: replenishmentParams.review_cycle_days,
               currency_code: filters.currency,
@@ -351,13 +353,7 @@ export default function App() {
           ))}
         </nav>
       )}
-      {supplierWorkspace ? (
-        <section className="filters">
-          <Select label="Moneda" value={filters.currency} options={filterData?.currencies}
-            onChange={(currency) => setFilters({ ...filters, currency: currency || undefined })}
-            emptyLabel="Predeterminada" />
-        </section>
-      ) : showsFilters && (
+      {showsFilters && (
         <FiltersBar
           filters={filters}
           setFilters={setFilters}
@@ -537,9 +533,10 @@ function FiltersBar({
       setFilters({ ...filters, from_date: historyFrom, to_date: historyTo });
   };
   const isReplenishment = tab === "purchase-recommendations";
-  const fields = filterFields(tab);
+  const supplierView = tab === "suppliers" && view !== "history";
+  const fields: Array<keyof Filters> = supplierView ? ["currency"] : filterFields(tab);
   const has = (field: keyof Filters) => fields.includes(field);
-  const showDates = tab !== "treasury" &&
+  const showDates = (!supplierView || Boolean(filters.provider_key)) && tab !== "treasury" &&
     (tab !== "inventory" || view === "movements") &&
     (tab !== "repairs" || view === "history");
   if (!showDates && !fields.length) return null;
@@ -598,6 +595,16 @@ function FiltersBar({
           </label>
         </>
       ) : null}
+      {supplierView && showDates && <>
+        <label>Alcance de ventas
+          <select value={filters.metric_scope || "commercial"} onChange={(event) =>
+            setFilters({ ...filters, metric_scope: event.target.value as Filters["metric_scope"] })}>
+            <option value="commercial">Comercial · vigentes</option>
+            <option value="audit">Auditoría · todos los estados</option>
+          </select>
+        </label>
+        <p className="muted filter-scope">El rango y el alcance filtran «Ventas del período». La sugerencia usa el último inventario y hasta un año de ventas vigentes.</p>
+      </>}
       {has("currency") && <Select
         label="Moneda"
         value={filters.currency}
@@ -2300,7 +2307,10 @@ function supplierQuantity(
       7,
   );
   const horizon = Math.max(1, Math.ceil(lead + reviewCycleDays));
-  const expected = Math.max(0, Number(product.daily_forecast || 0) * horizon);
+  const week = product.next_week;
+  const expected = Array.isArray(week) && week.length === 7
+    ? week.reduce((sum, units, day) => sum + Number(units) * (Math.floor(horizon / 7) + Number(day < horizon % 7)), 0)
+    : Math.max(0, Number(product.daily_forecast || 0) * horizon);
   const serviceLevel = Number(product.service_level || 0.92).toFixed(3);
   const zValues: Record<string, number> = {
     "0.750": 0.674,

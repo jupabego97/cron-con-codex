@@ -62,8 +62,14 @@ def supplier_workspace(
     weekly_budget: Annotated[Decimal, Query(ge=0)] = Decimal("15000000"),
     currency_code: Annotated[str | None, Query(min_length=3, max_length=10)] = None,
     review_cycle_days: Annotated[int, Query(ge=1, le=31)] = 7,
+    from_date: date | None = None,
+    to_date: date | None = None,
+    metric_scope: Literal["commercial", "audit"] = "commercial",
 ) -> dict:
+    if from_date and to_date and from_date > to_date:
+        raise HTTPException(status_code=422, detail="Revisa el rango de fechas")
     result = service.supplier_workspace(
+        from_date=from_date, to_date=to_date, metric_scope=metric_scope,
         as_of=business_today(),
         currency_code=currency_code or get_settings().analytics_default_currency_code,
         weekly_budget=weekly_budget,
@@ -73,6 +79,18 @@ def supplier_workspace(
     if result is None:
         raise HTTPException(status_code=404, detail="Proveedor no encontrado")
     return result
+
+
+@router.get("/supplier-comparison")
+def supplier_comparison(
+    service: Annotated[ProcurementPlanningService, Depends(planning_service)],
+    provider_key: Annotated[int, Query(gt=0)],
+    currency_code: Annotated[str, Query(min_length=3, max_length=10)],
+    review_cycle_days: Annotated[int, Query(ge=1, le=31)] = 7,
+) -> dict:
+    return service.supplier_comparison(
+        provider_key, currency_code.upper(), business_today(), review_cycle_days
+    )
 
 
 @router.get("/preview")
