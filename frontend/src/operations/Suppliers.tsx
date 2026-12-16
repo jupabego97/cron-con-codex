@@ -1,10 +1,12 @@
 import { useState } from "react";
-import { cutDateTime, money, number, shortDate } from "../format";
+import { query } from "../api";
+import { State, useResource } from "./Shared";
+import { cutDateTime, money, number, percent, shortDate } from "../format";
 
 type Amount = string | number;
 type Decision =
   | "buy_now" | "buy_weekly" | "deferred_budget" | "alternative" | "alternative_over_budget"
-  | "covered" | "reconcile" | "review_stock" | "review_cost" | "blocked_data";
+  | "review_demand" | "no_reorder" | "covered" | "reconcile" | "review_stock" | "review_cost" | "blocked_data";
 
 type Supplier = {
   supplier_key: number;
@@ -12,7 +14,9 @@ type Supplier = {
   linked_products: number;
   opportunity_count: number;
   review_count: number;
-  cycle: { days: number; source: "orders" | "bills" | "fallback"; intervals: number };
+  out_count: number;
+  low_count: number;
+  cycle: { next_date?: string; shortest?: number; longest?: number; days: number; source: "orders" | "bills" | "fallback"; intervals: number };
 };
 
 type Opportunity = {
@@ -20,6 +24,17 @@ type Opportunity = {
   name: string;
   reference: string | null;
   decision: Decision;
+  supply: { bridge: Amount; counted: Amount; late: Amount; uncertain: Amount; shortage: Amount };
+  inactive_days: number;
+  margin_per_cost: Amount | null;
+  empirical_reserve: boolean;
+  cycle_variation: Amount;
+  lead_variation: Amount | null;
+  sales: {
+    period: Amount; windows: Record<string, Amount>; change: Amount | null;
+    purchased: Amount | null; purchase_date: string | null; sold: Amount; returned: Amount;
+    stockout_days: number; lost_estimate: Amount;
+  };
   stock_status: "out" | "low" | "available" | "unknown";
   lead_time_source: "policy" | "receipts" | "fallback";
   supplier_last_order_date: string | null;
@@ -50,6 +65,7 @@ export type SupplierWorkspaceData = {
   as_of_date: string;
   currency_code: string;
   weekly_budget: Amount;
+  review_cycle_days: number;
   data_quality: { ready: boolean; snapshot_at: string | null; warnings: string[] };
   recent_documents: {
     alegra_id: string;
@@ -63,6 +79,8 @@ export type SupplierWorkspaceData = {
 };
 
 const decisionLabels: Record<Decision, string> = {
+  review_demand: "Revisar rotación",
+  no_reorder: "Sin demanda reciente",
   covered: "Sin compra adicional",
   buy_now: "Comprar hoy",
   buy_weekly: "Comprar esta semana",
@@ -89,16 +107,27 @@ export default function SupplierWorkspace({
   selectSupplier: (key?: string) => void;
   openHistory: () => void;
 }) {
+  const [compare, setCompare] = useState(false);
   const [search, setSearch] = useState("");
-  const [stockFilter, setStockFilter] = useState<"all" | "out" | "low">("all");
+  const [stockFilter, setStockFilter] = useState("attention");
   const { ready, warnings, snapshot_at: snapshotAt } = data.data_quality;
   const supplier = selected ? data.suppliers[0] : undefined;
   const term = normalize(search);
   const suppliers = data.suppliers.filter((item) => normalize(item.supplier).includes(term));
-  const lines = data.lines.filter((item) =>
-    (stockFilter === "all" || item.stock_status === stockFilter) &&
-    normalize(`${item.name} ${item.reference ?? ""}`).includes(term),
-  );
+  const proposals = data.lines.filter((item) => ["buy_now", "buy_weekly"].includes(item.decision));
+  const investment = proposals.reduce((total, item) => total + Number(item.estimated_value), 0);
+  const matches = data.lines.filter((item) =>
+    normalize(`${item.name} ${item.reference ?? ""}`).includes(term));
+  const groups = [
+    { key: "attention", label: "Prioridad", rows: matches.filter((line) =>
+      !["covered", "no_reorder"].includes(line.decision) || line.stock_status === "low" || line.stock_status === "out") },
+    { key: "buy", label: "Compra sugerida", rows: matches.filter((line) => ["buy_now", "buy_weekly"].includes(line.decision)) },
+    { key: "out", label: "Agotados", rows: matches.filter((line) => line.stock_status === "out") },
+    { key: "low", label: "Por agotarse", rows: matches.filter((line) => line.stock_status === "low") },
+    { key: "all", label: "Todos", rows: matches },
+  ];
+  const active = stockFilter;
+  const lines = groups.find((group) => group.key === active)!.rows;
 
   return (
     <>
@@ -127,8 +156,13 @@ export default function SupplierWorkspace({
           <>
             <div className="supplier-context">
               <div>
+                <h3>Compra sugerida</h3>
+                <strong className="supplier-cycle">{ready ? money(investment, data.currency_code) : "Por validar"}</strong>
+                <p>{number(proposals.length)} referencias dentro del presupuesto · sin flete</p>
                 <h3>Tiempo entre pedidos</h3>
                 <strong className="supplier-cycle">{number(supplier.cycle.days)} días</strong>
+                {supplier.cycle.next_date && <p>Rango observado de {supplier.cycle.shortest} a {supplier.cycle.longest} días.
+                  Próxima fecha según el ciclo{supplier.cycle.next_date < data.as_of_date ? " (ya pasó)" : ""} · {shortDate(supplier.cycle.next_date)}</p>}
                 <p className="muted">{supplier.cycle.source === "fallback"
                   ? "Ciclo de referencia. Faltan fechas para estimar el ritmo de este proveedor."
                   : `Mediana de ${supplier.cycle.intervals} intervalos entre ${supplier.cycle.source === "orders"
@@ -149,17 +183,24 @@ export default function SupplierWorkspace({
                 {data.recent_documents.length === 5 && <small>Se muestran los cinco documentos más recientes.</small>}
               </div>
             </div>
+            <details className="supplier-order" onToggle={(event) => setCompare(event.currentTarget.open)}>
+              <summary>Comparar las dos recomendaciones con ventas históricas</summary>
+              {compare && <Comparison supplier={supplier.supplier_key} currency={data.currency_code} cycle={data.review_cycle_days} />}
+            </details>
             <h3>Productos para revisar</h3>
             {data.lines.length > 0 && <div className="supplier-filters" role="group" aria-label="Filtrar por existencias">
-              {([["all", "Todos"], ["out", "Agotados"], ["low", "Por agotarse"]] as const).map(([key, label]) =>
-                <button key={key} aria-pressed={stockFilter === key} onClick={() => setStockFilter(key)}>
-                  {label} ({key === "all" ? data.lines.length : data.lines.filter((line) => line.stock_status === key).length})
+              {groups.map(({key, label, rows}) =>
+                <button key={key} aria-pressed={active === key} onClick={() => setStockFilter(key)}>
+                  {label} ({rows.length})
                 </button>
               )}
             </div>}
             {data.lines.length > 0 && <label>
               Buscar producto
-              <input type="search" value={search} onChange={(event) => setSearch(event.target.value)}
+              <input type="search" value={search} onChange={(event) => {
+                setSearch(event.target.value);
+                if (stockFilter === "attention" && event.target.value) setStockFilter("all");
+              }}
                 placeholder="Nombre o referencia" />
             </label>}
             {lines.length > 0 ? (
@@ -168,6 +209,7 @@ export default function SupplierWorkspace({
                   <thead>
                     <tr>
                       <th scope="col">Producto</th>
+                      <th scope="col">Ventas del período</th>
                       <th scope="col">Existencias</th>
                       <th scope="col">Cantidad sugerida</th>
                       <th scope="col">Importe estimado</th>
@@ -180,7 +222,8 @@ export default function SupplierWorkspace({
               </div>
             ) : <p className="empty">
               {term ? "No hay productos que coincidan con la búsqueda."
-                : stockFilter !== "all" ? "Sin productos con este estado."
+                : stockFilter === "attention" && data.lines.length ? "Sin prioridades. Abre Todos para consultar el catálogo."
+                : stockFilter !== "all" && data.lines.length ? "Sin productos con este estado."
                 : supplier.linked_products === 0 ? "Sin referencias vinculadas en esta moneda."
                 : ready ? "Sin necesidad de reposición para este proveedor."
                 : "Las recomendaciones estarán disponibles cuando se actualicen los datos."}
@@ -195,8 +238,8 @@ export default function SupplierWorkspace({
             <p className="muted">{number(suppliers.length)} de {number(data.suppliers.length)} proveedores</p>
             {suppliers.length > 0 ? (
               <div className="table-scroll">
-                <table>
-                  <thead><tr><th scope="col">Proveedor</th><th scope="col">Oportunidades</th><th scope="col">Por revisar</th></tr></thead>
+                <table className="supplier-list">
+                  <thead><tr><th scope="col">Proveedor</th><th scope="col">Agotados</th><th scope="col">Por agotarse</th><th scope="col">Oportunidades</th><th scope="col">Por revisar</th></tr></thead>
                   <tbody>
                     {suppliers.map((item) => (
                       <tr key={item.supplier_key}>
@@ -205,8 +248,10 @@ export default function SupplierWorkspace({
                             {item.supplier}
                           </button>
                         </th>
-                        <td>{number(item.opportunity_count)}</td>
-                        <td>{number(item.review_count)}</td>
+                        <td data-label="Agotados">{number(item.out_count)}</td>
+                        <td data-label="Por agotarse">{number(item.low_count)}</td>
+                        <td data-label="Oportunidades">{number(item.opportunity_count)}</td>
+                        <td data-label="Por revisar">{number(item.review_count)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -235,6 +280,21 @@ function OpportunityRow({ line, currency }: { line: Opportunity; currency: strin
             : "Sin compras registradas a este proveedor"}
         </small>
       </th>
+      <td data-label="Ventas del período">
+        <strong>{number(line.sales.period)} u.</strong>
+        <small className="table-subtitle">{line.sales.change == null ? "Sin base previa" :
+          `${Number(line.sales.change) > 0 ? "+" : ""}${percent(line.sales.change)} en 30 días frente a los 30 anteriores`}</small>
+        <details>
+          <summary>Ver rotación</summary>
+          {Object.entries(line.sales.windows).map(([days, units]) =>
+            <div key={days}>Últimos {days} días · {number(units)} u.</div>)}
+          {line.sales.purchase_date && <p>El {shortDate(line.sales.purchase_date)} se facturaron {number(line.sales.purchased)} u. de este proveedor.
+            Desde el día siguiente se vendieron {number(line.sales.sold)} u. y se devolvieron {number(line.sales.returned)} u. de todos los lotes.</p>}
+          {line.sales.stockout_days > 0 && <p>{line.sales.stockout_days} días sin stock excluidos.
+            Demanda potencial sin atender ≈ {number(line.sales.lost_estimate)} u. al ritmo previsto.</p>}
+          {line.margin_per_cost != null && <p>Margen histórico por unidad sobre costo de compra · {percent(Number(line.margin_per_cost) * 100)}</p>}
+        </details>
+      </td>
       <td data-label="Existencias">
         <strong className={`stock-${line.stock_status}`}>{
           {out: "Agotado", low: "Por agotarse", available: "Disponible", unknown: "Por verificar"}[line.stock_status]
@@ -244,6 +304,11 @@ function OpportunityRow({ line, currency }: { line: Opportunity; currency: strin
             : `${number(line.quantity_on_hand)} u. en stock`}
           {Number(line.quantity_in_transit) > 0 && ` · ${number(line.quantity_in_transit)} u. en camino (todos los proveedores)`}
         </small>
+        {Number(line.supply.shortage) > 0 && <small className="table-subtitle stock-out">
+          Riesgo antes de la entrega · faltan ≈ {number(line.supply.shortage)} u. con las fechas conocidas
+        </small>}
+        {Number(line.supply.late) > 0 && <small className="table-subtitle stock-low">{number(line.supply.late)} u. llegan fuera del período. Revisar antes de duplicar el pedido.</small>}
+        {Number(line.supply.uncertain) > 0 && <small className="table-subtitle stock-low">Confirmar fecha de {number(line.supply.uncertain)} u. descontadas.</small>}
         {line.stock_status === "low" && <small className="table-subtitle">
           Quedan ≈ {number(line.coverage_days)} días al ritmo de venta previsto
         </small>}
@@ -251,6 +316,8 @@ function OpportunityRow({ line, currency }: { line: Opportunity; currency: strin
       <td data-label="Cantidad sugerida">
         <strong>{quantityForReview ? decisionLabels[line.decision] : `${number(line.recommended_quantity)} u.`}</strong>
         {!quantityForReview && <small className="table-subtitle">{decisionLabels[line.decision]}</small>}
+        {line.decision === "review_demand" && <small className="table-subtitle">{line.inactive_days} días con disponibilidad observada sin venta.</small>}
+        {line.decision === "review_cost" && <small className="table-subtitle">{number(line.recommended_quantity)} u. por validar</small>}
         {line.preferred_supplier && <small className="table-subtitle">Primera opción: {line.preferred_supplier}</small>}
         <small className="table-subtitle">Entrega en {line.explanation.lead_time_days} días ({
           {policy: "configurada", receipts: "según recepciones", fallback: "estimada por defecto"}[line.lead_time_source]
@@ -260,7 +327,10 @@ function OpportunityRow({ line, currency }: { line: Opportunity; currency: strin
           <div>{line.explanation.review_cycle_days} días entre pedidos + {line.explanation.lead_time_days} días de entrega
             = {line.forecast_horizon_days} días de cobertura objetivo.</div>
           <div>Demanda prevista {number(line.explanation.expected_horizon_demand)} u. + reserva {number(line.explanation.safety_stock)} u.</div>
-          <div>Se descuentan las existencias y las unidades en camino. Mínimo {number(line.minimum_order_quantity)} u. y múltiplos de {number(line.pack_size)} u.</div>
+          <div>Reserva según {line.empirical_reserve ? "errores históricos del pronóstico" : "demanda prevista"}. Se descuentan existencias y {number(line.supply.counted)} u. en camino. Mínimo {number(line.minimum_order_quantity)} u. y múltiplos de {number(line.pack_size)} u.</div>
+          {Number(line.supply.bridge) > 0 && <div>Faltan {number(line.supply.bridge)} u. hasta que llegue un pedido posterior.</div>}
+          {Number(line.cycle_variation) > 0 && <div>Variación del ciclo usada en la reserva · {number(line.cycle_variation)} días.</div>}
+          {Number(line.lead_variation) > 0 && <div>Variación de entrega · {number(line.lead_variation)} días.</div>}
           <div>Confianza {line.confidence}.</div>
         </details>
       </td>
@@ -273,4 +343,51 @@ function OpportunityRow({ line, currency }: { line: Opportunity; currency: strin
       </td>
     </tr>
   );
+}
+
+type Outcome = {
+  products: number;
+  missing: Amount;
+  gaps: number;
+  investment: Amount;
+  average_capital: Amount;
+  remaining: Amount;
+  coverage: Amount | null;
+  margin_return: Amount | null;
+};
+
+function Comparison({supplier, currency, cycle}: {supplier: number; currency: string; cycle: number}) {
+  const path = "/procurement/supplier-comparison" + query({}, {
+    provider_key: supplier, currency_code: currency, review_cycle_days: cycle,
+  });
+  const { data, loading, error } = useResource<{
+    cuts: { cut: string; cycle: number; previous: Outcome; current: Outcome }[];
+  }>(path);
+  return <>
+    <State loading={loading} error={error} />
+    {data && !data.cuts.length && <p>Faltan capturas históricas con costos y períodos de venta completos para comparar.</p>}
+    {data && data.cuts.length > 0 && <>
+      <p>Cada corte simula un pedido independiente con el inventario registrado, las políticas actuales y las ventas posteriores.
+        Se excluyen tránsito histórico, presupuesto y demanda perdida sin registrar. Las fechas pueden tener períodos superpuestos.</p>
+      {data.cuts.map(({cut, cycle, previous, current}) => <div className="table-scroll" key={cut}>
+        <table className="comparison-table">
+          <caption>{shortDate(cut)} · {current.products} referencias · ciclo de {cycle} días</caption>
+          <thead><tr><th>Indicador simulado</th><th>Anterior</th><th>Nuevo</th></tr></thead>
+          <tbody>
+            {[
+              ["Inversión", money(previous.investment, currency), money(current.investment, currency)],
+              ["Unidades sin atender", number(previous.missing), number(current.missing)],
+              ["Días con faltante por referencia (suma)", number(previous.gaps), number(current.gaps)],
+              ["Capital medio en inventario", money(previous.average_capital, currency), money(current.average_capital, currency)],
+              ["Unidades al cierre", number(previous.remaining), number(current.remaining)],
+              ["Cobertura final en días", number(previous.coverage), number(current.coverage)],
+              ["Margen sobre capital medio", ...[previous, current].map((result) =>
+                result.margin_return == null ? "—" : percent(Number(result.margin_return) * 100))],
+            ].map(([label, before, after]) =>
+              <tr key={label}><th scope="row">{label}</th><td>{before}</td><td>{after}</td></tr>)}
+          </tbody>
+        </table>
+      </div>)}
+    </>}
+  </>;
 }

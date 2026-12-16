@@ -154,3 +154,22 @@
   .supplier-products th, .supplier-products td { padding: 4px 0; border: 0; }
   .supplier-products td::before { content: attr(data-label); display: block; font-size: .72rem; color: #b9c9e4; }
 }
+
+.comparison-table { min-width: 0; }
+.comparison-table caption { text-align: left; padding: 12px 0; font-weight: 700; }
+.comparison-table td { overflow-wrap: anywhere; }
+.supplier-products td { max-width: 260px; overflow-wrap: anywhere; }
+@media (max-width: 700px) {
+  .supplier-products td { max-width: none; }
+  .supplier-directory table:not(.supplier-products) { min-width: 0; }
+  .supplier-directory th, .supplier-directory td { font-size: .78rem; padding: 6px 3px; }
+  .supplier-directory .detail-link { overflow-wrap: anywhere; }
+}
+@media (max-width: 700px) {
+  .supplier-list, .supplier-list tbody { display: block; }
+  .supplier-list thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .supplier-list tr { display: grid; grid-template-columns: 1fr 1fr; padding: 10px 0; border-bottom: 1px solid #344566; }
+  .supplier-list th { grid-column: 1 / -1; }
+  .supplier-list th, .supplier-list td { border: none; }
+  .supplier-list td::before { content: attr(data-label); color: #b9c9e4; margin-right: 6px; }
+}
